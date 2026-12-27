@@ -6,7 +6,7 @@
 
 **Recover the video from MP4 recordings that no longer open.**
 
-When a phone dies, a camera loses power or a program crashes while it records, the MP4 file is left without its index. The pictures are still in the file, but players refuse it and FFmpeg reports `moov atom not found`. mp4-rescue finds the pictures and writes them into a new, playable file.
+When a phone dies, a camera loses power or a program crashes while it records, the MP4 file is left without its index. The pictures and the sound are still in the file, but players refuse it and FFmpeg reports `moov atom not found`. mp4-rescue finds them and writes them into a new, playable file.
 
 It is written in [Rattle](https://github.com/anthropics/rattle), a Rust-like language that checks proofs about the code.
 
@@ -45,9 +45,10 @@ The original recording is only read, and existing files are never overwritten.
 | Feature | Status |
 |---|---|
 | H.264 video | Supported |
-| H.264 video with sound in the same file | Supported, but the new file is silent |
+| AAC sound, mono to surround | Supported, also with the extensions of HE-AAC, which are not tested yet |
+| Other sound, such as PCM, or more than one sound track | Left out with a message. The pictures are still rescued |
 | Rotated phone videos | The rotation is taken from the reference. Not tested yet |
-| Variable frame rate | The average rate of the reference is used, so the speed may differ slightly |
+| Variable frame rate, common on phones | The average rate is taken from the length of the sound, so pictures and sound stay together overall but may be briefly apart. Without sound, the average of the reference is used |
 | B-frames, common in videos from editing programs | Supported, also in interlaced videos |
 | H.265 / HEVC, common on recent phones | Not supported yet, refused with a message |
 | Recordings larger than the free memory | Not supported yet |
@@ -56,20 +57,20 @@ Data that never reached the storage cannot be recovered by any program.
 
 ## How it works
 
-1. **Learn from the reference.** Read the decoder settings, the frame rate and what the pictures of this encoder look like.
-2. **Scan the recording.** Search its data for pictures. Sound can resemble a picture by chance, so candidates that hide others are rejected.
+1. **Learn from the reference.** Read the decoder settings, the frame rate and what the pictures and the sound of this encoder look like.
+2. **Scan the recording.** Pictures say how long they are. Frames of AAC sound do not, so each is read bit by bit to its end. Where the data is damaged, the scanner searches for the next piece that fits. Sound can resemble a picture by chance, so candidates that hide others are rejected.
 3. **Restore the order.** Read from each picture when it is shown. With B-frames, that is not the order in which they are stored.
-4. **Write a new file.** Copy the pictures unchanged, from the first one where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
+4. **Write a new file.** Copy the pictures and the sound unchanged, from the first picture where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
 
 ## What is proved
 
 The scanner has contracts, in [`scan/src/lib.rt`](scan/src/lib.rt), that hold for **any** input, however damaged:
 
-- Every picture that it reports lies inside the recording. None is empty, and no two overlap.
-- The bytes of a picture are copied exactly as they were recorded.
+- Every picture and every frame of sound that it reports lies inside the recording. None is empty, no two pictures overlap, and no two frames of sound do.
+- The function that reads out a piece returns exactly the bytes that were recorded there.
 - The scanner always finishes, and never panics.
 
-The reader of the H.264 headers, in [`h264/src/lib.rt`](h264/src/lib.rt), is proved to finish and never to panic, for any bytes. That the order it gives is right is only tested.
+The readers of the H.264 headers, in [`h264/src/lib.rt`](h264/src/lib.rt), and of AAC sound, in [`aac/src/lib.rt`](aac/src/lib.rt), are proved to finish and never to panic, for any bytes. That the order and the lengths they give are right is only tested.
 
 The contracts do **not** promise that every picture is found, or that everything found is a picture. The [tests](#testing) cover that. The command-line program in [`cli/`](cli/src) has no contracts about its results; Rattle checks only that it is safe.
 
@@ -108,6 +109,7 @@ The program is then `bazel-bin/cli/mp4_rescue`. This build checks every proof. P
 While you work on the code, this rechecks the proofs of the project alone, without a final verdict:
 
 ```sh
+bazel run //aac:aac.dev
 bazel run //scan:scan.dev
 bazel run //h264:h264.dev
 bazel run //cli:mp4_rescue.dev
@@ -144,23 +146,23 @@ fixtures/make.sh
 tests/rescue.py build/mp4-rescue
 ```
 
-They generate videos, cut them off so that they lose their index, and compare every rescued picture with the original, both its bytes and the decoded image. Some of the sound is changed to resemble pictures. They also run the program on 400 randomly damaged files, none of which may crash it.
+They generate videos, cut them off so that they lose their index, and compare every rescued picture and frame of sound with the original, both the bytes and what they decode to. Some of the sound is changed to resemble pictures. They also run the program on 400 randomly damaged files, none of which may crash it.
 
 ### Real videos
 
-Version 0.2.0 was also tried on 129 private H.264 videos from phones, editing programs and online services, each cut off at 80% and without its index. The video itself served as the reference, which is easier than a different one.
+Version 0.3.0 was also tried on 144 private H.264 videos, most of them from editing programs and online services. Each was cut off at 80% and lost its index.
 
-| | |
-|---|---|
-| Videos with every whole picture back, in the right order | 108 of 129 |
-| Whole pictures missing in the other 21 | 19, of 173,054 in all videos |
+| Reference | Videos | Every whole picture back | Every whole frame of sound back |
+|---|---|---|---|
+| Another video with the same settings | 90 | 90 | 80 of 80 with sound |
+| The video itself, which is easier | 144 | 144 | 119 of 119 with sound |
 
-Where a picture is missing or a false one is left, a player may show a short disturbance.
+The rules were adjusted while testing on these videos, so expect somewhat worse results on others. They were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
 
 ## Roadmap
 
 - [x] B-frames
-- [ ] Sound
+- [x] AAC sound
 - [ ] H.265 / HEVC
 - [ ] Recordings larger than the memory
 
@@ -174,3 +176,5 @@ Licensed under either of
 - the MIT licence ([LICENSE-MIT](LICENSE-MIT)),
 
 at your option.
+
+The tables in [`aac/src/tables.rt`](aac/src/tables.rt) are made from those of [aac-decoder](https://github.com/StayBlue/aac-decoder), Copyright (c) 2026 StayBlue, under the MIT licence in [`aac/LICENSE-aac-decoder`](aac/LICENSE-aac-decoder).

@@ -70,7 +70,7 @@ fn rescue(request: &Request) -> Result<String, String> {
     if mp4::has_index(&broken) {
         return Err(about_broken("still has its index (moov), so this program cannot help"));
     }
-    let found = scan::scan(&broken, mp4::media_start(&broken), &model.camera);
+    let scan::Found { pictures: found, sounds } = scan::scan(&broken, mp4::media_start(&broken), &model.camera);
     // Nothing before the first key picture can be decoded.
     let skipped = found.iter().take_while(|f| !f.key).count();
     let frames = &found[skipped..];
@@ -89,14 +89,41 @@ fn rescue(request: &Request) -> Result<String, String> {
         Err(_) if !model.reordered => None,
         Err(e) => return Err(about_broken(&e)),
     };
-    let (head, index) = mp4::wrap(&model, &sizes, &keys, shown.as_deref())?;
-    let mut pieces: Vec<&[u8]> = Vec::with_capacity(frames.len() + 2);
+    let mut step = model.step;
+    if let (true, Some(speech)) = (model.uneven, &model.speech) {
+        // The sound always runs at the same speed, so it tells how long the pictures took. A short one is too rough.
+        let ticks = sounds.len() as u128 * u128::from(speech.step);
+        if ticks >= u128::from(speech.scale) * 10 {
+            let all = ticks * u128::from(model.scale) / u128::from(speech.scale);
+            step = u32::try_from(all / found.len() as u128).ok().filter(|s| *s > 0).unwrap_or(step);
+        }
+    }
+    let film = mp4::Film { sizes: &sizes, keys: &keys, shown: shown.as_deref(), step, left_out: skipped };
+    // Pictures and sound stay in the order in which they were recorded.
+    let mut media: Vec<&[u8]> = Vec::with_capacity(frames.len() + sounds.len());
+    let mut kinds = Vec::with_capacity(frames.len() + sounds.len());
+    let mut waiting = frames.iter().zip(&pictures).peekable();
+    for sound in &sounds {
+        while let Some((_, picture)) = waiting.next_if(|(frame, _)| frame.start < sound.start) {
+            media.push(*picture);
+            kinds.push(false);
+        }
+        media.push(scan::bytes(&broken, *sound).ok_or("a sound lies outside the recording")?);
+        kinds.push(true);
+    }
+    for (_, picture) in waiting {
+        media.push(*picture);
+        kinds.push(false);
+    }
+    let lengths: Vec<usize> = sounds.iter().map(|s| s.size).collect();
+    let (head, index) = mp4::wrap(&model, &film, &lengths, &kinds)?;
+    let mut pieces: Vec<&[u8]> = Vec::with_capacity(media.len() + 2);
     pieces.push(&head);
-    pieces.extend_from_slice(&pictures);
+    pieces.extend_from_slice(&media);
     pieces.push(&index);
     write(&request.output, &pieces)?;
 
-    let tenths = frames.len() as u64 * u64::from(model.step) * 10 / u64::from(model.scale);
+    let tenths = frames.len() as u64 * u64::from(step) * 10 / u64::from(model.scale);
     let mut report = format!(
         "rescued {} pictures, about {}.{} seconds, into {}",
         frames.len(),
@@ -107,7 +134,15 @@ fn rescue(request: &Request) -> Result<String, String> {
     if skipped > 0 {
         report.push_str(&format!("\nleft out {skipped} pictures before the first key picture"));
     }
-    report.push_str("\nsound is not rescued yet");
+    match &model.speech {
+        Some(speech) if !sounds.is_empty() => {
+            let tenths = sounds.len() as u64 * u64::from(speech.step) * 10 / u64::from(speech.scale);
+            report.push_str(&format!("\nrescued about {}.{} seconds of sound", tenths / 10, tenths % 10));
+        }
+        Some(_) => report.push_str("\nno sound was found"),
+        None if model.sounds => report.push_str("\nthe sound is in a format that is not supported yet, so it is left out"),
+        None => {}
+    }
     Ok(report)
 }
 

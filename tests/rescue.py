@@ -17,9 +17,9 @@ def run(broken, reference, output):
     return subprocess.run([program, broken, "--reference", reference, "--output", output], capture_output=True, text=True, timeout=30)
 
 
-def packets(path):
-    """The bytes of each picture, where ffprobe says that they lie."""
-    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v", "-show_packets", "-of", "json", path])
+def packets(path, kind="v"):
+    """The bytes of each picture or frame of sound, where ffprobe says that they lie."""
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind, "-show_packets", "-of", "json", path])
     data = Path(path).read_bytes()
     return [data[int(p["pos"]) : int(p["pos"]) + int(p["size"])] for p in json.loads(out)["packets"]], [int(p["pos"]) + int(p["size"]) for p in json.loads(out)["packets"]]
 
@@ -31,9 +31,16 @@ def pictures(path):
     return [line.split(",")[-1].strip() for line in done.stdout.splitlines() if not line.startswith("#")]
 
 
-def times(path):
+def samples(path, seconds):
+    """The decoded sound of the first seconds."""
+    done = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, "-map", "0:a", "-t", str(seconds), "-f", "s16le", "-"], capture_output=True)
+    assert done.returncode == 0 and not done.stderr, done.stderr
+    return done.stdout
+
+
+def times(path, kind="v"):
     """When each picture is shown, in the order in which they are stored."""
-    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path], text=True)
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries", "packet=pts_time", "-of", "csv=p=0", path], text=True)
     return [float(line.strip(",")) for line in out.split()]
 
 
@@ -56,11 +63,11 @@ def set_traps(kind):
     assert count > 50
     path = work / f"trapped{kind}.mp4"
     path.write_bytes(data)
-    return path
+    return path, count // 5
 
 
 def rescues(kind, trapped=False):
-    broken = set_traps(kind) if trapped else fixtures / f"broken{kind}.mp4"
+    broken, traps = set_traps(kind) if trapped else (fixtures / f"broken{kind}.mp4", 0)
     healthy, output = fixtures / f"healthy{kind}.mp4", work / f"rescued{kind}-{trapped}.mp4"
     before = hashlib.sha256(broken.read_bytes()).digest()
     done = run(broken, fixtures / f"reference{kind}.mp4", output)
@@ -77,11 +84,28 @@ def rescues(kind, trapped=False):
     kept = set(sorted(due).index(t) for t in due[: len(whole)])
     assert shown == [p for i, p in enumerate(pictures(healthy)) if i in kept], "it shows other pictures, or in another order"
     # At the end, where pictures are missing, those behind them move up.
+    # Where the time between pictures varies, only the average is known.
     late = [abs(a - b) for a, b in zip(times(output), due)][:-8]
-    assert max(late) < 0.002, f"a picture is shown {max(late)} seconds off"
+    assert max(late) < (0.5 if kind == "-uneven" else 0.002), f"a picture is shown {max(late)} seconds off"
     again = run(broken, fixtures / f"reference{kind}.mp4", output)
     assert again.returncode == 1 and "cannot be written" in again.stderr, "it wrote over a file"
-    return f"{len(got)} of {len(whole)} whole pictures, the same bytes and the same images"
+    heard, ends = packets(healthy, "a")
+    if not heard:
+        return f"{len(got)} of {len(whole)} whole pictures, the same bytes and the same images"
+    sound, _ = packets(output, "a")
+    if kind == "-other":
+        assert not sound and "not supported yet" in done.stdout, done.stdout
+        return f"{len(got)} of {len(whole)} whole pictures, and it says that the sound is left out"
+    whole_sound = [p for p, end in zip(heard, ends) if end <= size]
+    if trapped:
+        # The traps are written over some of the sound, so that part can't come back.
+        missing = len(whole_sound) - len(set(whole_sound) & set(sound))
+        assert missing <= traps, f"{missing} frames of sound are missing, but only {traps} were damaged"
+        return f"{len(got)} of {len(whole)} whole pictures, and {len(whole_sound) - missing} of {len(whole_sound) - traps} undamaged frames of sound"
+    assert sound == whole_sound, f"{len(sound)} frames of sound instead of {len(whole_sound)}, or other bytes"
+    seconds = times(output, "a")[-1] - 0.1
+    assert samples(output, seconds) == samples(healthy, seconds), "it sounds different, or not at the same time"
+    return f"{len(got)} of {len(whole)} whole pictures and {len(sound)} of {len(whole_sound)} frames of sound, the same when decoded"
 
 
 def refuses(broken, reference, words):
@@ -95,7 +119,7 @@ def refuses(broken, reference, words):
 def survives_damage(seed):
     """Random damage may cost pictures, but the program must end by itself: with 0 or 1, never by a signal."""
     r = random.Random(seed)
-    source, healthy = [("broken-audio", "reference"), ("broken-export", "reference-export")][seed // 2 % 2]
+    source, healthy = [("broken-audio", "reference-audio"), ("broken-export", "reference-export")][seed // 2 % 2]
     data = bytearray((fixtures / f"{source}.mp4").read_bytes()[: r.randrange(1, 200_000)])
     reference = bytearray((fixtures / f"{healthy}.mp4").read_bytes())
     for _ in range(r.randrange(1, 200)):
@@ -120,6 +144,11 @@ jobs = {
     "B-frames as from an editing program": lambda: rescues("-export"),
     "sound that looks like pictures": lambda: rescues("-export", trapped=True),
     "B-frames in an interlaced video": lambda: rescues("-interlaced"),
+    "a varying frame rate, as on phones": lambda: rescues("-uneven"),
+    "a reference that shows little": lambda: rescues("-poor"),
+    "sound in mono": lambda: rescues("-mono"),
+    "surround sound and pictures in parts": lambda: rescues("-surround"),
+    "sound in another format": lambda: rescues("-other"),
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),
 }

@@ -1,17 +1,25 @@
-//! Finds the H.264 pictures in the data of a recording that lost its index, and copies them.
+//! Finds the H.264 pictures and the AAC sound in the data of a recording that lost its index, and copies them.
 //!
 //! The recording may hold anything, so nothing in it is believed before it fits.
 
 #![targets("x86_64-linux")]
 #![total]
 
-/// One picture with the units that belong to it, such as its parameter sets. It lies in the recording as one piece.
+/// One picture with the units that belong to it, such as its parameter sets, or one frame of sound. It lies in the
+/// recording as one piece.
 #[derive(Drop, Clone, Copy)]
 pub struct Frame {
     pub start: usize,
     pub size: usize,
     /// Decoding can begin here.
     pub key: bool,
+}
+
+/// What a recording holds, in the order in which it was recorded.
+#[derive(Drop)]
+pub struct Found {
+    pub pictures: Vec<Frame>,
+    pub sounds: Vec<Frame>,
 }
 
 /// One NAL unit with the four bytes before it that hold its length.
@@ -38,6 +46,18 @@ pub struct Camera {
     pub openings: [u8; 256],
     /// Some pictures are stored in several parts.
     pub parts: bool,
+    /// None if the video has no sound, or in a format that can't be read.
+    pub sound: Option<Sound>,
+}
+
+/// What the sound of one camera looks like, learned from a healthy video.
+#[derive(Drop)]
+pub struct Sound {
+    pub format: aac::Format,
+    /// No frame is larger.
+    pub largest: usize,
+    /// Which first bytes its frames have, divided by 2. They hold the kind of the frame's first part and its number.
+    pub heads: [bool; 128],
 }
 
 /// Heads of pictures in three groups, as bits: key pictures, others that are needed, and those that are not.
@@ -194,31 +214,137 @@ fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<U
     Some(found)
 }
 
-/// The pictures from `from` on, in the order in which they were recorded. There are none behind the end.
-pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Vec<Frame>
-    ensures { from ≤ length data.now → specs.Fits from result (length data.now) }
+/// The size of the frame of sound at `at`, if the bytes there look like one that is whole.
+fn frame(data: &[u8], at: usize, sound: &Sound) -> Option<usize>
+    requires { at ≤ length data.now }
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some size ↦ (0 < size) × (at + size ≤ length data.now)
+        ]
+    }
+{
+    if at >= data.len() {
+        return None;
+    }
+    if !sound.heads[(data[at] / 2) as usize] {
+        return None;
+    }
+    let size = aac::size(data.split_at(at).1, sound.format)?;
+    if size > sound.largest {
+        return None;
+    }
+    Some(size)
+}
+
+/// Whether the unit at `at` may go on after the end of the recording.
+fn cut_off(data: &[u8], at: usize, camera: &Camera) -> bool
+    requires { at ≤ length data.now }
+{
+    let left = data.len() - at;
+    if left < 6 {
+        return true;
+    }
+    let high = data[at] as usize * 256 + data[at + 1] as usize;
+    let low = data[at + 2] as usize * 256 + data[at + 3] as usize;
+    let size = high * 65536 + low;
+    size > left - 4 && size <= camera.largest && camera.heads[data[at + 4] as usize]
+}
+
+/// Whether a picture seems to begin somewhere after `from` and before `to`.
+fn hides_picture(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
+    requires { (from < to) × (to ≤ length data.now) }
+{
+    let mut at = from + 1;
+    'search: while at < to {
+        if let Some(one) = unit(data, at, true, camera) {
+            if one.picture {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The size of the frame of sound at `at`, or None if it is likely that the bytes there only look like one.
+///
+/// If nothing known comes right before it, which `fresh` says, a picture has to follow it, or two more frames.
+/// Otherwise it is enough that it hides no picture, as a damaged frame may that seems longer than it is.
+fn likely_frame(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<usize>
+    requires { at ≤ length data.now }
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some size ↦ (0 < size) × (at + size ≤ length data.now)
+        ]
+    }
+{
+    let Some(sound) = &camera.sound else {
+        return None;
+    };
+    let size = frame(data, at, sound)?;
+    let next = at + size;
+    if unit(data, next, true, camera).is_some() {
+        return Some(size);
+    }
+    if !fresh {
+        if frame(data, next, sound).is_none() && hides_picture(data, at, next, camera) {
+            return None;
+        }
+        return Some(size);
+    }
+    let second = frame(data, next, sound)?;
+    if unit(data, next + second, true, camera).is_none() && frame(data, next + second, sound).is_none() {
+        return None;
+    }
+    Some(size)
+}
+
+/// The pictures and the sound from `from` on, in the order in which they were recorded. There are none behind the end.
+pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
+    ensures {
+        from ≤ length data.now
+          → specs.Fits from result.pictures (length data.now) × specs.Fits from result.sounds (length data.now)
+    }
 {
     let mut frames = Vec::new();
+    let mut sounds = Vec::new();
     if from > data.len() {
-        return frames;
+        return Found { pictures: frames, sounds };
     }
     let mut at = from;
     // Where the picture that is being put together begins.
     let mut begin = from;
     let mut picture = false;
     let mut key = false;
+    // Whether the bytes right before `at` could be read.
+    let mut known = true;
     'scan: while at < data.len() {
         match likely_unit(data, at, begin == at, camera) {
             None => {
-                if picture {
+                // A picture of several parts is of no use if the recording ends in one of them.
+                let torn = data.len() - at >= 6 && data[at + 5] < 128 && cut_off(data, at, camera);
+                if picture && !(camera.parts && torn) {
                     frames.push(Frame { start: begin, size: at - begin, key });
                 }
-                at += 1;
+                match likely_frame(data, at, !known, camera) {
+                    None => {
+                        at += 1;
+                        known = false;
+                    }
+                    Some(size) => {
+                        sounds.push(Frame { start: at, size, key: true });
+                        at += size;
+                        known = true;
+                    }
+                }
                 begin = at;
                 picture = false;
                 key = false;
             }
             Some(found) => {
+                known = true;
                 if picture && found.begins {
                     frames.push(Frame { start: begin, size: at - begin, key });
                     begin = at;
@@ -238,10 +364,10 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Vec<Frame>
     if picture {
         frames.push(Frame { start: begin, size: at - begin, key });
     }
-    frames
+    Found { pictures: frames, sounds }
 }
 
-/// The bytes of one picture, exactly as they were recorded. None only if it doesn't lie in the recording.
+/// The bytes of one picture or frame of sound, exactly as they were recorded. None only if it doesn't lie in the recording.
 pub fn bytes(data: &[u8], frame: Frame) -> Option<&[u8]>
     ensures {
         elim result [

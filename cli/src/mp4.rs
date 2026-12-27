@@ -10,13 +10,19 @@ pub struct Model {
     pub shape: Vec<u8>,
     /// Ticks in a second.
     pub scale: u32,
-    /// Ticks from one picture to the next.
+    /// Ticks from one picture to the next, on average.
     pub step: u32,
+    /// That time is not always the same, so the average of another recording may differ.
+    pub uneven: bool,
     pub camera: Camera,
     /// The first sequence parameter set, which says how the pictures are counted.
     pub parameters: Vec<u8>,
     /// Its pictures are not stored in the order in which they are shown.
     pub reordered: bool,
+    /// None if there is no sound, or none that can be rescued.
+    pub speech: Option<Speech>,
+    /// There is sound, whether or not it can be rescued.
+    pub sounds: bool,
 }
 
 struct Part<'a> {
@@ -77,6 +83,18 @@ pub fn media_start(data: &[u8]) -> usize {
 pub fn model(data: &[u8]) -> Result<Model, String> {
     const ODD: &str = "is not a healthy MP4 video";
     let moov = find(data, b"moov").ok_or(ODD)?;
+    let (mut speech, mut heard, mut sounds) = (None, None, 0);
+    for track in parts(moov.inside).into_iter().filter(|p| p.name == *b"trak") {
+        let Some(mdia) = find(track.inside, b"mdia") else { continue };
+        if find(mdia.inside, b"hdlr").and_then(|h| h.inside.get(8..12)) == Some(b"soun".as_slice()) {
+            sounds += 1;
+            (speech, heard) = sound(data, mdia.inside, track.inside).unzip();
+        }
+    }
+    // The frames of two tracks can't be told apart.
+    if sounds > 1 {
+        (speech, heard) = (None, None);
+    }
     for track in parts(moov.inside).into_iter().filter(|p| p.name == *b"trak") {
         let Some(mdia) = find(track.inside, b"mdia") else { continue };
         let Some(hdlr) = find(mdia.inside, b"hdlr") else { continue };
@@ -106,14 +124,33 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let mdhd = find(mdia.inside, b"mdhd").ok_or(ODD)?.inside;
         let at = if mdhd.first() == Some(&1) { 20 } else { 12 };
         let scale = number(mdhd, at).filter(|n| *n > 0).ok_or(ODD)?;
-        let step = usual_step(find(table, b"stts").ok_or(ODD)?.inside).ok_or(ODD)?;
-        return Ok(Model { description: stsd.whole.to_vec(), shape, scale, step, camera: camera(data, table).ok_or(ODD)?, parameters, reordered });
+        let steps = find(table, b"stts").ok_or(ODD)?.inside;
+        let step = usual_step(steps).ok_or(ODD)?;
+        let mut camera = camera(data, table).ok_or(ODD)?;
+        camera.sound = heard;
+        // Some programs also write the parameter sets before key pictures, even if this video has them only here.
+        camera.heads[parameters.first().map_or(0, |head| usize::from(*head))] = true;
+        if let Some(head) = sets.get(8 + length + 3) {
+            camera.heads[usize::from(*head)] = true;
+        }
+        return Ok(Model {
+            description: stsd.whole.to_vec(),
+            shape,
+            scale,
+            step,
+            uneven: uneven(steps, step),
+            camera,
+            parameters,
+            reordered,
+            speech,
+            sounds: sounds > 0,
+        });
     }
     Err("has no video track".to_string())
 }
 
-/// Looks at every unit of the healthy video. None if its tables do not fit together.
-fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
+/// The bytes of each picture or each frame of sound of one track. None if its tables do not fit together.
+fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
     let sizes = find(table, b"stsz")?.inside;
     let runs = find(table, b"stsc")?.inside;
     let (chunks, wide) = match find(table, b"stco") {
@@ -121,10 +158,10 @@ fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
         None => (find(table, b"co64")?.inside, true),
     };
     let count = number(sizes, 8)?;
-    let mut camera = Camera { largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false };
-    // `run` is the line of `stsc` that says how many pictures lie in the chunk.
-    let (mut picture, mut chunk, mut run) = (0u32, 0u32, 0usize);
-    while picture < count {
+    let mut found = Vec::new();
+    // `run` is the line of `stsc` that says how many pieces lie in the chunk.
+    let (mut piece, mut chunk, mut run) = (0u32, 0u32, 0usize);
+    while piece < count {
         while number(runs, 8 + (run + 1) * 12).is_some_and(|first| first <= chunk + 1) {
             run += 1;
         }
@@ -135,40 +172,183 @@ fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
             number(chunks, 8 + chunk as usize * 4)? as usize
         };
         for _ in 0..number(runs, 8 + run * 12 + 4)? {
-            if picture == count {
+            if piece == count {
                 break;
             }
             let size = match number(sizes, 4)? {
-                0 => number(sizes, 12 + picture as usize * 4)?,
+                0 => number(sizes, 12 + piece as usize * 4)?,
                 same => same,
             } as usize;
-            let whole = data.get(at..at.checked_add(size)?)?;
-            let mut inside = 0;
-            while let Some(length) = number(whole, inside) {
-                let head = *whole.get(inside + 4)?;
-                camera.heads[head as usize] = true;
-                if matches!(head & 31, 1 | 5) {
-                    camera.largest = camera.largest.max(length as usize);
-                    let second = *whole.get(inside + 5)?;
-                    if second >= 128 {
-                        camera.openings[scan::opening(second) as usize] |= scan::group(head);
-                    } else {
-                        camera.parts = true;
-                    }
-                } else {
-                    camera.largest_other = camera.largest_other.max(length as usize);
-                }
-                inside += 4 + length as usize;
-            }
+            found.push(data.get(at..at.checked_add(size)?)?);
             at += size;
-            picture += 1;
+            piece += 1;
         }
         chunk += 1;
+    }
+    Some(found)
+}
+
+/// Looks at every unit of the healthy video. None if its tables do not fit together.
+fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
+    let mut camera = Camera { largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false, sound: None };
+    for whole in pieces(data, table)? {
+        let mut inside = 0;
+        while let Some(length) = number(whole, inside) {
+            let head = *whole.get(inside + 4)?;
+            camera.heads[head as usize] = true;
+            if matches!(head & 31, 1 | 5) {
+                camera.largest = camera.largest.max(length as usize);
+                let second = *whole.get(inside + 5)?;
+                if second >= 128 {
+                    camera.openings[scan::opening(second) as usize] |= scan::group(head);
+                } else {
+                    camera.parts = true;
+                }
+            } else {
+                camera.largest_other = camera.largest_other.max(length as usize);
+            }
+            inside += 4 + length as usize;
+        }
+    }
+    // Where the scene changes, a picture may be stored like a key picture without being one. A short video has none.
+    for groups in &mut camera.openings {
+        if *groups & 1 != 0 {
+            *groups |= 2;
+        }
     }
     // The healthy video may show something plain, whose pictures are small.
     camera.largest = camera.largest.saturating_mul(16).max(1 << 20);
     camera.largest_other = camera.largest_other.saturating_mul(4).max(1024);
     Some(camera)
+}
+
+/// Goes into a descriptor of the box `esds`: its kind and what it holds.
+fn descriptor(data: &[u8]) -> Option<(u8, &[u8])> {
+    let kind = *data.first()?;
+    let (mut size, mut at) = (0usize, 1);
+    loop {
+        let byte = *data.get(at)?;
+        size = size << 7 | usize::from(byte & 127);
+        at += 1;
+        if byte < 128 {
+            break;
+        }
+        if at > 4 {
+            return None;
+        }
+    }
+    let rest = data.get(at..)?;
+    Some((kind, &rest[..size.min(rest.len())]))
+}
+
+/// The settings of the AAC decoder, if this is AAC of the common profile, also below the extensions of HE-AAC.
+fn format(entry: &Part<'_>) -> Option<aac::Format> {
+    if entry.name != *b"mp4a" {
+        return None;
+    }
+    // The later versions of QuickTime's box have more numbers before the boxes in it.
+    let boxes = match entry.inside.get(8..10)? {
+        [0, 0] => 28,
+        [0, 1] => 44,
+        _ => return None,
+    };
+    let boxes = entry.inside.get(boxes..)?;
+    let esds = match find(boxes, b"esds") {
+        Some(esds) => esds.inside,
+        None => find(find(boxes, b"wave")?.inside, b"esds")?.inside,
+    };
+    let (3, stream) = descriptor(esds.get(4..)?)? else { return None };
+    // Only the plain form, without any of the optional numbers.
+    if *stream.get(2)? & 0xe0 != 0 {
+        return None;
+    }
+    let (4, decoder) = descriptor(stream.get(3..)?)? else { return None };
+    if *decoder.first()? != 0x40 {
+        return None;
+    }
+    let (5, settings) = descriptor(decoder.get(13..)?)? else { return None };
+    let (first, second) = (*settings.first()?, *settings.get(1)?);
+    let rate = (first & 7) << 1 | second >> 7;
+    let channels = u32::from(second >> 3 & 15);
+    if !matches!(first >> 3, 2 | 5 | 29) || rate > 11 || !(1..=7).contains(&channels) {
+        return None;
+    }
+    // Frames of 960 instead of 1024 samples are only used in broadcasting.
+    if first >> 3 == 2 && second & 4 != 0 {
+        return None;
+    }
+    Some(aac::Format { rate, channels: if channels == 7 { 8 } else { channels } })
+}
+
+/// How the sound of the rescued file is stored.
+pub struct Speech {
+    pub description: Vec<u8>,
+    pub scale: u32,
+    pub step: u32,
+    /// How many ticks at the start are not played, because the encoder only warmed up.
+    pub skip: u64,
+}
+
+/// Reads all the sound of the healthy video, to be sure that its frames can be told apart.
+fn sound(data: &[u8], mdia: &[u8], track: &[u8]) -> Option<(Speech, scan::Sound)> {
+    let table = find(find(mdia, b"minf")?.inside, b"stbl")?.inside;
+    let stsd = find(table, b"stsd")?;
+    let format = format(&part(stsd.inside.get(8..)?, 0)?)?;
+    let mut sound = scan::Sound { format, largest: 0, heads: [false; 128] };
+    let frames = pieces(data, table)?;
+    for frame in &frames {
+        if aac::size(frame, format) != Some(frame.len()) {
+            return None;
+        }
+        sound.heads[usize::from(*frame.first()? >> 1)] = true;
+        sound.largest = sound.largest.max(frame.len());
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    // Any frame may begin with filling. FFmpeg writes some once in a while.
+    sound.heads[96..112].fill(true);
+    // The healthy video may be quieter. The standard allows 768 bytes for a channel, but some frames are a bit larger.
+    sound.largest = sound.largest.max(format.channels as usize * 1024);
+    let mdhd = find(mdia, b"mdhd")?.inside;
+    let scale = number(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 }).filter(|n| *n > 0)?;
+    let stts = find(table, b"stts")?.inside;
+    // The last frame may be shorter, so the step that comes most often counts.
+    let (mut step, mut often, mut at) = (0, 0, 8);
+    while let (Some(count), Some(ticks)) = (number(stts, at), number(stts, at + 4)) {
+        if count > often {
+            (step, often) = (ticks, count);
+        }
+        at += 8;
+    }
+    if step == 0 {
+        return None;
+    }
+    let skip = skipped(track).unwrap_or(0);
+    Some((Speech { description: stsd.whole.to_vec(), scale, step, skip }, sound))
+}
+
+/// Where the first edit of a track that shows something begins, in ticks of the track.
+fn skipped(track: &[u8]) -> Option<u64> {
+    let elst = find(find(track, b"edts")?.inside, b"elst")?.inside;
+    let wide = elst.first() == Some(&1);
+    let line = if wide { 20 } else { 12 };
+    for i in 0..number(elst, 4)? as usize {
+        let at = 8 + i.checked_mul(line)?;
+        let from = if wide {
+            u64::from(number(elst, at + 8)?) << 32 | u64::from(number(elst, at + 12)?)
+        } else {
+            match number(elst, at + 4)? {
+                u32::MAX => u64::MAX,
+                from => u64::from(from),
+            }
+        };
+        // The highest number marks a pause.
+        if from != u64::MAX {
+            return Some(from);
+        }
+    }
+    None
 }
 
 /// The time between two pictures, on average. Phones vary it a little.
@@ -182,6 +362,20 @@ fn usual_step(stts: &[u8]) -> Option<u32> {
     }
     let step = ticks.checked_add(pictures / 2)?.checked_div(pictures)?;
     u32::try_from(step).ok().filter(|n| *n > 0)
+}
+
+/// Whether more than one in a hundred steps differs from the average by more than a tenth.
+fn uneven(stts: &[u8], step: u32) -> bool {
+    let (mut all, mut other) = (0u64, 0u64);
+    let mut at = 8;
+    while let (Some(count), Some(ticks)) = (number(stts, at), number(stts, at + 4)) {
+        all += u64::from(count);
+        if ticks.abs_diff(step) > step / 10 {
+            other += u64::from(count);
+        }
+        at += 8;
+    }
+    other > all / 100
 }
 
 fn boxed(name: &[u8; 4], pieces: &[&[u8]]) -> Result<Vec<u8>, String> {
@@ -218,79 +412,187 @@ fn delays(shown: &[usize], step: u32) -> Result<(u32, Vec<u8>), String> {
     Ok((small(late)?, boxed(b"ctts", &[&words(&lines)])?))
 }
 
-/// What stands before and after the pictures in the new file. They lie between the two without a gap.
-/// `shown` is the place of each picture when they are shown, if that is not the order in which they are stored.
-pub fn wrap(model: &Model, sizes: &[usize], keys: &[bool], shown: Option<&[usize]>) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2avc1mp41"])?;
-    let media = sizes.iter().fold(0usize, |n, s| n + s);
-    head.extend_from_slice(&words(&[1]));
-    head.extend_from_slice(b"mdat");
-    head.extend_from_slice(&(media as u64 + 16).to_be_bytes());
+/// Pieces of one track that lie in the new file without a gap.
+struct Chunk {
+    start: u64,
+    count: u32,
+}
 
-    let count = small(sizes.len())?;
-    let ticks = u64::from(count) * u64::from(model.step);
-    let long = || "the recording is too long".to_string();
-    let duration = u32::try_from(ticks).map_err(|_| long())?;
-    let thousandths = u32::try_from(ticks * 1000 / u64::from(model.scale)).map_err(|_| long())?;
-    let unity = words(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]);
-
+/// The boxes `stsz`, `stsc` and `co64`, which say where each piece of a track lies.
+fn places(sizes: &[usize], chunks: &[Chunk]) -> Result<Vec<u8>, String> {
     let mut table = Vec::with_capacity(sizes.len());
     for size in sizes {
         table.push(small(*size)?);
     }
-    let mut marks = Vec::new();
-    for (i, key) in keys.iter().enumerate() {
-        if *key {
-            marks.push(small(i + 1)?);
+    let (mut runs, mut starts, mut lines, mut last) = (Vec::new(), Vec::new(), 0, 0);
+    for (i, chunk) in chunks.iter().enumerate() {
+        if chunk.count != last {
+            runs.extend_from_slice(&[small(i + 1)?, chunk.count, 1]);
+            lines += 1;
+            last = chunk.count;
         }
+        starts.extend_from_slice(&chunk.start.to_be_bytes());
     }
-    let start = head.len() as u64;
-    let (late, ctts) = match shown {
-        Some(shown) => delays(shown, model.step)?,
-        None => (0, Vec::new()),
-    };
-    // Starts the film with its first picture, and not with the wait before it.
-    let edits = if late > 0 {
-        let from = late.checked_mul(model.step).ok_or_else(long)?;
-        boxed(b"edts", &[&boxed(b"elst", &[&words(&[0, 1, thousandths, from, 0x10000])])?])?
+    let mut out = boxed(b"stsc", &[&words(&[0, lines]), &words(&runs)])?;
+    out.extend_from_slice(&boxed(b"stsz", &[&words(&[0, 0, small(sizes.len())?]), &words(&table)])?);
+    out.extend_from_slice(&boxed(b"co64", &[&words(&[0, small(chunks.len())?]), &starts])?);
+    Ok(out)
+}
+
+/// What sets the two tracks apart.
+struct Track<'a> {
+    id: u32,
+    kind: &'a [u8; 4],
+    name: &'a [u8],
+    media_head: Vec<u8>,
+    /// Loudness, then the matrix and the size.
+    shape: Vec<u8>,
+    scale: u32,
+    /// In ticks, and in thousandths of a second.
+    duration: u32,
+    thousandths: u32,
+    /// How many ticks at the start are not shown.
+    skip: u32,
+    table: Vec<u8>,
+}
+
+fn trak(track: &Track<'_>) -> Result<Vec<u8>, String> {
+    let edits = if track.skip > 0 {
+        boxed(b"edts", &[&boxed(b"elst", &[&words(&[0, 1, track.thousandths, track.skip, 0x10000])])?])?
     } else {
         Vec::new()
     };
-    let stbl = boxed(
-        b"stbl",
-        &[
-            &model.description,
-            &boxed(b"stts", &[&words(&[0, 1, count, model.step])])?,
-            &ctts,
-            &boxed(b"stss", &[&words(&[0, small(marks.len())?]), &words(&marks)])?,
-            &boxed(b"stsc", &[&words(&[0, 1, 1, count, 1])])?,
-            &boxed(b"stsz", &[&words(&[0, 0, count]), &words(&table)])?,
-            &boxed(b"co64", &[&words(&[0, 1]), &start.to_be_bytes()])?,
-        ],
-    )?;
     let dref = boxed(b"dref", &[&words(&[0, 1]), &boxed(b"url ", &[&words(&[1])])?])?;
-    let minf = boxed(
-        b"minf",
-        &[&boxed(b"vmhd", &[&words(&[1, 0, 0])])?, &boxed(b"dinf", &[&dref])?, &stbl],
-    )?;
+    let minf = boxed(b"minf", &[&track.media_head, &boxed(b"dinf", &[&dref])?, &boxed(b"stbl", &[&track.table])?])?;
     let mdia = boxed(
         b"mdia",
         &[
             // 0x55c4 is "und", an unknown language.
-            &boxed(b"mdhd", &[&words(&[0, 0, 0, model.scale, duration, 0x55c40000])])?,
-            &boxed(b"hdlr", &[&words(&[0, 0]), b"vide", &words(&[0, 0, 0]), b"VideoHandler\0"])?,
+            &boxed(b"mdhd", &[&words(&[0, 0, 0, track.scale, track.duration, 0x55c40000])])?,
+            &boxed(b"hdlr", &[&words(&[0, 0]), track.kind, &words(&[0, 0, 0]), track.name])?,
             &minf,
         ],
     )?;
-    let tkhd = boxed(b"tkhd", &[&words(&[3, 0, 0, 1, 0, thousandths, 0, 0, 0, 0]), &model.shape])?;
-    let trak = boxed(b"trak", &[&tkhd, &edits, &mdia])?;
+    let tkhd = boxed(b"tkhd", &[&words(&[3, 0, 0, track.id, 0, track.thousandths, 0, 0, 0]), &track.shape])?;
+    boxed(b"trak", &[&tkhd, &edits, &mdia])
+}
+
+/// The pictures of the new file.
+pub struct Film<'a> {
+    pub sizes: &'a [usize],
+    pub keys: &'a [bool],
+    /// The place of each picture when they are shown, if that is not the order in which they are stored.
+    pub shown: Option<&'a [usize]>,
+    /// Ticks from one picture to the next.
+    pub step: u32,
+    /// How many pictures at the start were left out, although their sound was not.
+    pub left_out: usize,
+}
+
+/// What stands before and after the pictures and the sound in the new file. They lie between the two without a gap.
+/// `order` says of each piece whether it is sound.
+pub fn wrap(model: &Model, film: &Film<'_>, sounds: &[usize], order: &[bool]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2avc1mp41"])?;
+    let media = film.sizes.iter().chain(sounds).fold(0usize, |n, s| n + s);
+    head.extend_from_slice(&words(&[1]));
+    head.extend_from_slice(b"mdat");
+    head.extend_from_slice(&(media as u64 + 16).to_be_bytes());
+
+    // Pieces of the same kind in a row make a chunk.
+    let mut chunks: [Vec<Chunk>; 2] = [Vec::new(), Vec::new()];
+    let mut sizes = [film.sizes.iter(), sounds.iter()];
+    let mut at = head.len() as u64;
+    let mut before = None;
+    for sound in order {
+        let kind = usize::from(*sound);
+        if before != Some(kind) {
+            chunks[kind].push(Chunk { start: at, count: 0 });
+            before = Some(kind);
+        }
+        if let (Some(chunk), Some(size)) = (chunks[kind].last_mut(), sizes[kind].next()) {
+            chunk.count += 1;
+            at += *size as u64;
+        }
+    }
+
+    let long = || "the recording is too long".to_string();
+    let length = |count: usize, step: u32, scale: u32| -> Result<(u32, u32), String> {
+        let ticks = u64::from(small(count)?) * u64::from(step);
+        let thousandths = u64::try_from(u128::from(ticks) * 1000 / u128::from(scale)).map_err(|_| long())?;
+        Ok((u32::try_from(ticks).map_err(|_| long())?, u32::try_from(thousandths).map_err(|_| long())?))
+    };
+    let unity = words(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000]);
+
+    let count = small(film.sizes.len())?;
+    let (duration, thousandths) = length(film.sizes.len(), film.step, model.scale)?;
+    let mut marks = Vec::new();
+    for (i, key) in film.keys.iter().enumerate() {
+        if *key {
+            marks.push(small(i + 1)?);
+        }
+    }
+    let (late, ctts) = match film.shown {
+        Some(shown) => delays(shown, film.step)?,
+        None => (0, Vec::new()),
+    };
+    let mut table = model.description.clone();
+    table.extend_from_slice(&boxed(b"stts", &[&words(&[0, 1, count, film.step])])?);
+    table.extend_from_slice(&ctts);
+    table.extend_from_slice(&boxed(b"stss", &[&words(&[0, small(marks.len())?]), &words(&marks)])?);
+    table.extend_from_slice(&places(film.sizes, &chunks[0])?);
+    let mut shape = words(&[0]);
+    shape.extend_from_slice(&model.shape);
+    let mut tracks = trak(&Track {
+        id: 1,
+        kind: b"vide",
+        name: b"VideoHandler\0",
+        media_head: boxed(b"vmhd", &[&words(&[1, 0, 0])])?,
+        shape,
+        scale: model.scale,
+        duration,
+        thousandths,
+        // Starts the film with its first picture, and not with the wait before it.
+        skip: late.checked_mul(film.step).ok_or_else(long)?,
+        table,
+    })?;
+
+    let mut longest = thousandths;
+    if let (Some(speech), false) = (&model.speech, sounds.is_empty()) {
+        let (duration, thousandths) = length(sounds.len(), speech.step, speech.scale)?;
+        // The sound of the pictures that were left out is not played.
+        let without = film.left_out as u128 * u128::from(film.step) * u128::from(speech.scale) / u128::from(model.scale);
+        let skip = u32::try_from(without + u128::from(speech.skip)).map_err(|_| long())?;
+        let played = thousandths.saturating_sub(length(1, skip, speech.scale)?.1);
+        if skip < duration && played > 0 {
+            longest = longest.max(played);
+            let mut table = speech.description.clone();
+            table.extend_from_slice(&boxed(b"stts", &[&words(&[0, 1, small(sounds.len())?, speech.step])])?);
+            table.extend_from_slice(&places(sounds, &chunks[1])?);
+            // The first number is full loudness.
+            let mut shape = words(&[0x01000000]);
+            shape.extend_from_slice(&unity);
+            shape.extend_from_slice(&words(&[0, 0]));
+            tracks.extend_from_slice(&trak(&Track {
+                id: 2,
+                kind: b"soun",
+                name: b"SoundHandler\0",
+                media_head: boxed(b"smhd", &[&words(&[0, 0])])?,
+                shape,
+                scale: speech.scale,
+                duration,
+                thousandths: played,
+                skip,
+                table,
+            })?);
+        }
+    }
     let mvhd = boxed(
         b"mvhd",
         &[
-            &words(&[0, 0, 0, 1000, thousandths, 0x10000, 0x01000000, 0, 0]),
+            &words(&[0, 0, 0, 1000, longest, 0x10000, 0x01000000, 0, 0]),
             &unity,
-            &words(&[0, 0, 0, 0, 0, 0, 2]),
+            &words(&[0, 0, 0, 0, 0, 0, 3]),
         ],
     )?;
-    Ok((head, boxed(b"moov", &[&mvhd, &trak])?))
+    Ok((head, boxed(b"moov", &[&mvhd, &tracks])?))
 }

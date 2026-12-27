@@ -1,0 +1,463 @@
+//! Finds out how long a frame of AAC sound is. See ISO/IEC 13818-7 and ISO/IEC 14496-3, section 4.4.2.
+//!
+//! In an MP4 file only the index says where a frame ends. Without it, the frame has to be read to its last bit.
+//!
+//! The data may be damaged, so every function takes any bytes. All of them end and none panics.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod tables;
+
+use tables::*;
+
+/// How a video's sound is stored.
+#[derive(Drop, Clone, Copy)]
+pub struct Format {
+    /// The number that stands for the sampling frequency in the settings of the decoder. 3 is 48 kHz, for example.
+    pub rate: u8,
+    pub channels: u32,
+}
+
+/// Reads bit by bit, from the highest bit of each byte to the lowest.
+#[derive(Drop)]
+struct Bits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    /// The next bit of the byte at `at`.
+    mask: u8,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<bool> {
+        if self.at >= self.bytes.len() {
+            return None;
+        }
+        let set = self.bytes[self.at] & self.mask != 0;
+        if self.mask > 1 {
+            self.mask = self.mask / 2;
+        } else {
+            self.mask = 128;
+            self.at += 1;
+        }
+        Some(set)
+    }
+
+    /// A number of `count` bits.
+    fn number(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let bit = self.bit()?;
+            value = value.wrapping_mul(2).wrapping_add(if bit { 1 } else { 0 });
+        }
+        Some(value)
+    }
+
+    /// What the next code stands for. No code has more than 19 bits.
+    fn code(&mut self, tree: &[u16]) -> Option<u32> {
+        let mut node = 0usize;
+        for _ in 0..19u32 {
+            let side = if self.bit()? { 1usize } else { 0usize };
+            let place = node.wrapping_mul(2).wrapping_add(side);
+            if place >= tree.len() {
+                return None;
+            }
+            let next = tree[place];
+            if next >= LEAF {
+                return Some((next - LEAF) as u32);
+            }
+            node = next as usize;
+        }
+        None
+    }
+
+    /// Goes on to the next whole byte. None if a bit on the way is set, since encoders fill up with zeros.
+    fn align(&mut self) -> Option<()> {
+        for _ in 0..7u32 {
+            if self.mask == 128 {
+                break;
+            }
+            if self.bit()? {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+/// The windows of a channel: one long one, or eight short ones in groups.
+#[derive(Drop, Clone, Copy)]
+struct Windows {
+    short: bool,
+    /// How many bands of each group are stored.
+    bands: usize,
+    /// How many windows each group has.
+    groups: [u8; 8],
+    count: usize,
+}
+
+/// Where the bands of a window begin.
+fn borders(rate: u8, short: bool) -> &'static [u16] {
+    if short {
+        match rate {
+            0 | 1 => &SHORT_88200_96000,
+            2 => &SHORT_64000,
+            3 | 4 | 5 => &SHORT_32000_TO_48000,
+            6 | 7 => &SHORT_22050_24000,
+            8 | 9 | 10 => &SHORT_11025_TO_16000,
+            _ => &SHORT_8000,
+        }
+    } else {
+        match rate {
+            0 | 1 => &LONG_88200_96000,
+            2 => &LONG_64000,
+            3 | 4 => &LONG_44100_48000,
+            5 => &LONG_32000,
+            6 | 7 => &LONG_22050_24000,
+            8 | 9 | 10 => &LONG_11025_TO_16000,
+            _ => &LONG_8000,
+        }
+    }
+}
+
+fn windows(bits: &mut Bits, rate: u8) -> Option<Windows> {
+    if bits.bit()? {
+        return None;
+    }
+    let short = bits.number(2)? == 2;
+    bits.bit()?;
+    let mut groups = [0u8; 8];
+    groups[0] = 1;
+    let mut count = 1usize;
+    let bands;
+    if short {
+        bands = bits.number(4)? as usize;
+        for _ in 0..7u32 {
+            // A set bit says that the next window belongs to the group before it.
+            if !bits.bit()? {
+                count = count.wrapping_add(1);
+            }
+            let group = count.wrapping_sub(1);
+            if group >= 8 {
+                return None;
+            }
+            groups[group] = groups[group].wrapping_add(1);
+        }
+    } else {
+        bands = bits.number(6)? as usize;
+        // Prediction is not part of the common profile.
+        if bits.bit()? {
+            return None;
+        }
+    }
+    if bands >= borders(rate, short).len() {
+        return None;
+    }
+    Some(Windows { short, bands, groups, count })
+}
+
+/// Skips the numbers behind a code that is too large for the table: some ones, a zero, then that many bits and four.
+fn skip_large(bits: &mut Bits) -> Option<()> {
+    for ones in 0..9u32 {
+        if !bits.bit()? {
+            bits.number(ones.wrapping_add(4))?;
+            return Some(());
+        }
+    }
+    None
+}
+
+/// Skips one code with the signs behind it. Returns for how many frequencies it stood.
+fn skip_code(bits: &mut Bits, book: u8) -> Option<usize> {
+    match book {
+        1 => {
+            bits.code(&SPECTRUM_1)?;
+            return Some(4);
+        }
+        2 => {
+            bits.code(&SPECTRUM_2)?;
+            return Some(4);
+        }
+        3 | 4 => {
+            let four = if book == 3 { bits.code(&SPECTRUM_3)? } else { bits.code(&SPECTRUM_4)? };
+            // Four digits to the base 3. There is a sign for each that is not 0.
+            let mut left = four;
+            for _ in 0..4u32 {
+                if left % 3 != 0 {
+                    bits.bit()?;
+                }
+                left = left / 3;
+            }
+            return Some(4);
+        }
+        5 => {
+            bits.code(&SPECTRUM_5)?;
+            return Some(2);
+        }
+        6 => {
+            bits.code(&SPECTRUM_6)?;
+            return Some(2);
+        }
+        _ => {}
+    }
+    let (first, second) = match book {
+        7 | 8 => {
+            let two = if book == 7 { bits.code(&SPECTRUM_7)? } else { bits.code(&SPECTRUM_8)? };
+            (two / 8, two % 8)
+        }
+        9 | 10 => {
+            let two = if book == 9 { bits.code(&SPECTRUM_9)? } else { bits.code(&SPECTRUM_10)? };
+            (two / 13, two % 13)
+        }
+        11 => {
+            let two = bits.code(&SPECTRUM_11)?;
+            (two / 17, two % 17)
+        }
+        _ => return None,
+    };
+    if first != 0 {
+        bits.bit()?;
+    }
+    if second != 0 {
+        bits.bit()?;
+    }
+    if first == 16 {
+        skip_large(bits)?;
+    }
+    if second == 16 {
+        skip_large(bits)?;
+    }
+    Some(2)
+}
+
+/// Skips the filters that shape the noise over time.
+fn skip_filters(bits: &mut Bits, short: bool) -> Option<()> {
+    for _ in 0..(if short { 8u32 } else { 1u32 }) {
+        let filters = bits.number(if short { 1 } else { 2 })?;
+        if filters == 0 {
+            continue;
+        }
+        let fine = bits.bit()?;
+        for _ in 0..filters {
+            bits.number(if short { 4 } else { 6 })?;
+            let order = bits.number(if short { 3 } else { 5 })?;
+            if order == 0 {
+                continue;
+            }
+            bits.bit()?;
+            let packed = bits.bit()?;
+            let width = if fine {
+                if packed { 3u32 } else { 4u32 }
+            } else {
+                if packed { 2u32 } else { 3u32 }
+            };
+            for _ in 0..order {
+                bits.number(width)?;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Skips one channel. `shared` holds its windows if both channels of a pair have the same.
+/// `second` says that it may be told by its difference to the first channel.
+fn skip_channel(bits: &mut Bits, rate: u8, shared: Option<Windows>, second: bool) -> Option<()> {
+    let mut volume = bits.number(8)?;
+    let form = match shared {
+        Some(form) => form,
+        None => windows(bits, rate)?,
+    };
+
+    // Which table each band of each group is written with, group after group.
+    let mut books = [0u8; 128];
+    let mut filled = 0usize;
+    let (width, most) = if form.short { (3u32, 7u32) } else { (5u32, 31u32) };
+    for _ in 0..form.count {
+        let mut band = 0usize;
+        for _ in 0..64u32 {
+            if band >= form.bands {
+                break;
+            }
+            let book = (bits.number(4)? % 16) as u8;
+            if book == 12 || (book >= 14 && !second) {
+                return None;
+            }
+            for _ in 0..64u32 {
+                let more = bits.number(width)?;
+                for _ in 0..more {
+                    if band >= form.bands || filled >= 128 {
+                        return None;
+                    }
+                    books[filled] = book;
+                    filled += 1;
+                    band = band.wrapping_add(1);
+                }
+                if more != most {
+                    break;
+                }
+            }
+        }
+        if band != form.bands {
+            return None;
+        }
+    }
+
+    let mut noise = false;
+    for place in 0..filled {
+        if place >= 128 {
+            return None;
+        }
+        let book = books[place];
+        if book == 13 && !noise {
+            noise = true;
+            bits.number(9)?;
+        } else if book != 0 {
+            let change = bits.code(&SCALEFACTOR)?;
+            if book < 12 {
+                volume = volume.wrapping_add(change).wrapping_sub(60);
+                if volume > 255 {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let borders = borders(rate, form.short);
+    if bits.bit()? {
+        // Single peaks, only in long windows.
+        if form.short {
+            return None;
+        }
+        let peaks = bits.number(2)?.wrapping_add(1);
+        if bits.number(6)? as usize >= borders.len() {
+            return None;
+        }
+        for _ in 0..peaks {
+            bits.number(9)?;
+        }
+    }
+    if bits.bit()? {
+        skip_filters(bits, form.short)?;
+    }
+    // Gain control is not part of the common profile.
+    if bits.bit()? {
+        return None;
+    }
+
+    let mut place = 0usize;
+    for group in 0..form.count {
+        if group >= 8 {
+            return None;
+        }
+        let windows = form.groups[group] as usize;
+        for band in 0..form.bands {
+            let next = band.wrapping_add(1);
+            if place >= 128 || band >= borders.len() || next >= borders.len() {
+                return None;
+            }
+            let book = books[place];
+            place += 1;
+            if book == 0 || book >= 12 {
+                continue;
+            }
+            let wide = (borders[next] as usize).wrapping_sub(borders[band] as usize);
+            let frequencies = wide.wrapping_mul(windows);
+            let mut done = 0usize;
+            for _ in 0..512u32 {
+                if done >= frequencies {
+                    break;
+                }
+                done = done.wrapping_add(skip_code(bits, book)?);
+            }
+        }
+    }
+    Some(())
+}
+
+fn skip_pair(bits: &mut Bits, rate: u8) -> Option<()> {
+    if !bits.bit()? {
+        skip_channel(bits, rate, None, false)?;
+        return skip_channel(bits, rate, None, false);
+    }
+    let form = windows(bits, rate)?;
+    let mask = bits.number(2)?;
+    if mask == 3 {
+        return None;
+    }
+    if mask == 1 {
+        for _ in 0..form.count {
+            for _ in 0..form.bands {
+                bits.bit()?;
+            }
+        }
+    }
+    skip_channel(bits, rate, Some(form), false)?;
+    skip_channel(bits, rate, Some(form), true)
+}
+
+/// How many bytes the frame has that begins with `data`. None if there is none, or if it is cut off.
+pub fn size(data: &[u8], format: Format) -> Option<usize>
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some size ↦ (0 < size) × (size ≤ length data.now)
+        ]
+    }
+{
+    let mut bits = Bits { bytes: data, at: 0, mask: 128 };
+    let mut channels = 0u32;
+    let mut ended = false;
+    for _ in 0..64u32 {
+        let kind = bits.number(3)?;
+        if kind == 7 {
+            ended = true;
+            break;
+        }
+        if kind == 0 || kind == 3 {
+            bits.number(4)?;
+            skip_channel(&mut bits, format.rate, None, false)?;
+            channels = channels.wrapping_add(1);
+        } else if kind == 1 {
+            bits.number(4)?;
+            skip_pair(&mut bits, format.rate)?;
+            channels = channels.wrapping_add(2);
+        } else if kind == 4 {
+            // Any other data.
+            bits.number(4)?;
+            let aligned = bits.bit()?;
+            let mut count = bits.number(8)?;
+            if count == 255 {
+                count = count.wrapping_add(bits.number(8)?);
+            }
+            if aligned {
+                bits.align()?;
+            }
+            for _ in 0..count {
+                bits.number(8)?;
+            }
+        } else if kind == 6 {
+            // Filling, which may hold the high frequencies of HE-AAC.
+            let mut count = bits.number(4)?;
+            if count == 15 {
+                count = bits.number(8)?.wrapping_add(14);
+            }
+            for _ in 0..count {
+                bits.number(8)?;
+            }
+        } else {
+            return None;
+        }
+        if channels > format.channels {
+            return None;
+        }
+    }
+    if !ended || channels != format.channels {
+        return None;
+    }
+    bits.align()?;
+    let size = bits.at;
+    if size == 0 || size > data.len() {
+        return None;
+    }
+    Some(size)
+}
