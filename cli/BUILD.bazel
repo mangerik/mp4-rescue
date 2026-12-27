@@ -4,6 +4,7 @@ rattle_binary(
     name = "mp4_rescue",
     o3 = True,
     deps = [
+        "//h264",
         "//scan",
         "@rattle//library/std",
     ],

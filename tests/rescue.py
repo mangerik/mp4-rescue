@@ -3,13 +3,14 @@
 
 Usage: tests/rescue.py PROGRAM [FIXTURES]    (first run fixtures/make.sh)
 """
-import hashlib, json, os, random, subprocess, sys, tempfile
+import hashlib, json, os, random, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 program = os.path.abspath(sys.argv[1])
 fixtures = Path(sys.argv[2] if len(sys.argv) > 2 else Path(__file__).parent.parent / "fixtures/out")
-work = Path(tempfile.mkdtemp(prefix="mp4-rescue-"))
+folder = tempfile.TemporaryDirectory(prefix="mp4-rescue-")  # removed at the end
+work = Path(folder.name)
 
 
 def run(broken, reference, output):
@@ -30,8 +31,37 @@ def pictures(path):
     return [line.split(",")[-1].strip() for line in done.stdout.splitlines() if not line.startswith("#")]
 
 
-def rescues(kind):
-    broken, healthy, output = fixtures / f"broken{kind}.mp4", fixtures / f"healthy{kind}.mp4", work / f"rescued{kind}.mp4"
+def times(path):
+    """When each picture is shown, in the order in which they are stored."""
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path], text=True)
+    return [float(line.strip(",")) for line in out.split()]
+
+
+def set_traps(kind):
+    """Writes bytes into the sound that look like a unit right before a picture. In real sound they come up by chance."""
+    data = bytearray((fixtures / f"broken{kind}.mp4").read_bytes())
+    _, ends = packets(fixtures / f"healthy{kind}.mp4")
+    stored, _ = packets(fixtures / f"healthy{kind}.mp4")
+    begins = [end - len(p) for p, end in zip(stored, ends)]
+    # A note that hides the start of the picture, and a part of a picture that hides many.
+    second = next(p for p in stored if p[4] & 31 == 1)[4:6]
+    traps = [struct.pack(">I", 300) + b"\x06\x05", struct.pack(">I", 300_000) + second]
+    count = 0
+    for before, begin in zip(ends, begins[1:]):
+        if begin - before > 100 and begin < len(data):
+            count += 1
+            if count % 5 == 0:
+                trap = traps[count // 5 % 2]
+                data[begin - 20 : begin - 20 + len(trap)] = trap
+    assert count > 50
+    path = work / f"trapped{kind}.mp4"
+    path.write_bytes(data)
+    return path
+
+
+def rescues(kind, trapped=False):
+    broken = set_traps(kind) if trapped else fixtures / f"broken{kind}.mp4"
+    healthy, output = fixtures / f"healthy{kind}.mp4", work / f"rescued{kind}-{trapped}.mp4"
     before = hashlib.sha256(broken.read_bytes()).digest()
     done = run(broken, fixtures / f"reference{kind}.mp4", output)
     assert done.returncode == 0, done.stderr
@@ -42,7 +72,13 @@ def rescues(kind):
     got, _ = packets(output)
     assert got == whole, f"{len(got)} pictures instead of {len(whole)}, or other bytes"
     shown = pictures(output)
-    assert shown == pictures(healthy)[: len(whole)], "it shows other pictures"
+    # The healthy video shows some pictures between these that were cut off, so they are left out here.
+    due = times(healthy)
+    kept = set(sorted(due).index(t) for t in due[: len(whole)])
+    assert shown == [p for i, p in enumerate(pictures(healthy)) if i in kept], "it shows other pictures, or in another order"
+    # At the end, where pictures are missing, those behind them move up.
+    late = [abs(a - b) for a, b in zip(times(output), due)][:-8]
+    assert max(late) < 0.002, f"a picture is shown {max(late)} seconds off"
     again = run(broken, fixtures / f"reference{kind}.mp4", output)
     assert again.returncode == 1 and "cannot be written" in again.stderr, "it wrote over a file"
     return f"{len(got)} of {len(whole)} whole pictures, the same bytes and the same images"
@@ -59,8 +95,9 @@ def refuses(broken, reference, words):
 def survives_damage(seed):
     """Random damage may cost pictures, but the program must end by itself: with 0 or 1, never by a signal."""
     r = random.Random(seed)
-    data = bytearray((fixtures / "broken-audio.mp4").read_bytes()[: r.randrange(1, 200_000)])
-    reference = bytearray((fixtures / "reference.mp4").read_bytes())
+    source, healthy = [("broken-audio", "reference"), ("broken-export", "reference-export")][seed // 2 % 2]
+    data = bytearray((fixtures / f"{source}.mp4").read_bytes()[: r.randrange(1, 200_000)])
+    reference = bytearray((fixtures / f"{healthy}.mp4").read_bytes())
     for _ in range(r.randrange(1, 200)):
         data[r.randrange(len(data))] = r.randrange(256)
     if seed % 2:
@@ -79,7 +116,10 @@ jobs = {
     "video only": lambda: rescues(""),
     "with sound in between": lambda: rescues("-audio"),
     "with three minutes of noise": lambda: rescues("-noise"),
-    "B-frames are refused": lambda: refuses(fixtures / "broken-bframes.mp4", fixtures / "reference-bframes.mp4", "B-frames"),
+    "B-frames": lambda: rescues("-bframes"),
+    "B-frames as from an editing program": lambda: rescues("-export"),
+    "sound that looks like pictures": lambda: rescues("-export", trapped=True),
+    "B-frames in an interlaced video": lambda: rescues("-interlaced"),
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),
 }

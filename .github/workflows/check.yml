@@ -33,4 +33,4 @@ jobs:
       - uses: rattle-tools/setup-rattle@d5a03439d1a164d01f1c1e18240df91b64705531 # v1.1.1
         with:
           version: 0.2.0
-      - run: bazel build //scan //cli:mp4_rescue
+      - run: bazel build //scan //h264 //cli:mp4_rescue

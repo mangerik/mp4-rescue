@@ -1,6 +1,7 @@
 //! Writes a new, playable MP4 from a recording that lost its index. The recording itself is only read.
 
 mod mp4;
+mod order;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -52,7 +53,11 @@ fn write(path: &str, pieces: &[&[u8]]) -> Result<(), String> {
     // Fails if the file exists, so nothing is ever overwritten.
     let mut file = File::create_new(path).map_err(lost)?;
     for piece in pieces {
-        file.write_all(piece).map_err(lost)?;
+        if let Err(e) = file.write_all(piece) {
+            // This run made the file, and half of it is of no use.
+            let _ = fs::remove_file(path);
+            return Err(lost(e));
+        }
     }
     Ok(())
 }
@@ -74,12 +79,20 @@ fn rescue(request: &Request) -> Result<String, String> {
     }
     let sizes: Vec<usize> = frames.iter().map(|f| f.size).collect();
     let keys: Vec<bool> = frames.iter().map(|f| f.key).collect();
-    let (head, index) = mp4::wrap(&model, &sizes, &keys)?;
+    let mut pictures: Vec<&[u8]> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        pictures.push(scan::bytes(&broken, *frame).ok_or("a picture lies outside the recording")?);
+    }
+    let shown = match order::shown(&model.parameters, &pictures, &keys) {
+        Ok(shown) => shown,
+        // Without B-frames in the healthy video, it is likely that there are none here either.
+        Err(_) if !model.reordered => None,
+        Err(e) => return Err(about_broken(&e)),
+    };
+    let (head, index) = mp4::wrap(&model, &sizes, &keys, shown.as_deref())?;
     let mut pieces: Vec<&[u8]> = Vec::with_capacity(frames.len() + 2);
     pieces.push(&head);
-    for frame in frames {
-        pieces.push(scan::bytes(&broken, *frame).ok_or("a picture lies outside the recording")?);
-    }
+    pieces.extend_from_slice(&pictures);
     pieces.push(&index);
     write(&request.output, &pieces)?;
 

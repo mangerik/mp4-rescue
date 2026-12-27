@@ -34,8 +34,22 @@ pub struct Camera {
     pub largest_other: usize,
     /// Which first bytes its units have. That byte holds the kind of the unit, and an encoder uses only a few.
     pub heads: [bool; 256],
-    /// Which values `opening` has for the first parts of its pictures.
-    pub openings: [bool; 256],
+    /// Which values `opening` has for the first parts of its pictures: one bit for each `group` of heads.
+    pub openings: [u8; 256],
+    /// Some pictures are stored in several parts.
+    pub parts: bool,
+}
+
+/// Heads of pictures in three groups, as bits: key pictures, others that are needed, and those that are not.
+/// Each group begins in its own ways. A key picture is never a B-frame, for example.
+pub fn group(head: u8) -> u8 {
+    if head % 32 == 5 {
+        1
+    } else if head >= 32 {
+        2
+    } else {
+        4
+    }
 }
 
 /// The bits at the start of a picture that stay the same from one picture to the next, out of the byte behind the head.
@@ -91,7 +105,10 @@ fn unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
     if size > (if picture { camera.largest } else { camera.largest_other }) {
         return None;
     }
-    if picture && first && !camera.openings[opening(second) as usize] {
+    if picture && first && camera.openings[opening(second) as usize] & group(head) == 0 {
+        return None;
+    }
+    if picture && !first && !camera.parts {
         return None;
     }
     // Parameter sets and key pictures are always needed, notes and delimiters never.
@@ -115,19 +132,40 @@ fn unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
     })
 }
 
-/// Whether two units in a row begin somewhere after `from` and before `to`.
+/// Whether two units in a row begin somewhere after `from` and before `to`, or three that lie apart.
 ///
 /// Bytes of sound can look like the length and the head of a unit. Such a false unit is usually large, and hides the
-/// real pictures behind it. Two in a row are hardly ever chance, and a real unit has none inside.
+/// real pictures behind it. That many are hardly ever chance, and a real unit has none inside.
+///
+/// One is enough if it begins less than four bytes after `from`: then `from` is in the middle of a length.
 fn hides_others(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
     requires { (from < to) × (to ≤ length data.now) }
 {
     let mut at = from + 1;
+    let mut apart = 0u32;
+    // Where the last of those that lie apart ends.
+    let mut end = at;
     'search: while at < to {
         if let Some(one) = unit(data, at, true, camera) {
+            if at < from + 4 {
+                return true;
+            }
             let next = at + one.size;
+            // Encoders write 0, 0, 3 inside a unit wherever two zeros could be mistaken for its start. Read as a
+            // length, that is 768 to 1023, so such a unit says nothing.
+            if one.size >= 772 && one.size < 1028 {
+                at += 1;
+                continue;
+            }
             if next < to && unit(data, next, false, camera).is_some() {
                 return true;
+            }
+            if at >= end && next <= to {
+                if apart >= 2 {
+                    return true;
+                }
+                apart += 1;
+                end = next;
             }
         }
         at += 1;
@@ -146,7 +184,11 @@ fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<U
     }
 {
     let found = unit(data, at, fresh, camera)?;
-    if fresh && hides_others(data, at, at + found.size, camera) {
+    // Notes and parameter sets stand before a picture, never alone.
+    if !found.picture && unit(data, at + found.size, true, camera).is_none() {
+        return None;
+    }
+    if hides_others(data, at, at + found.size, camera) {
         return None;
     }
     Some(found)

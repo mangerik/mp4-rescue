@@ -13,6 +13,10 @@ pub struct Model {
     /// Ticks from one picture to the next.
     pub step: u32,
     pub camera: Camera,
+    /// The first sequence parameter set, which says how the pictures are counted.
+    pub parameters: Vec<u8>,
+    /// Its pictures are not stored in the order in which they are shown.
+    pub reordered: bool,
 }
 
 struct Part<'a> {
@@ -80,9 +84,7 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
             continue;
         }
         let table = find(mdia.inside, b"minf").and_then(|m| find(m.inside, b"stbl")).ok_or(ODD)?.inside;
-        if find(table, b"ctts").is_some() {
-            return Err("its pictures are stored out of order (B-frames), which is not supported yet".to_string());
-        }
+        let reordered = find(table, b"ctts").is_some();
         let stsd = find(table, b"stsd").ok_or(ODD)?;
         let entry = stsd.inside.get(8..).and_then(|d| part(d, 0)).ok_or(ODD)?;
         if entry.name != *b"avc1" {
@@ -92,6 +94,12 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         if avcc.inside.get(4).map(|b| b & 3) != Some(3) {
             return Err("stores the lengths of its units in an unusual way, which is not supported yet".to_string());
         }
+        let sets = avcc.inside;
+        if reordered && sets.get(5).map(|b| b & 31) != Some(1) {
+            return Err("has several parameter sets for B-frames, which is not supported yet".to_string());
+        }
+        let length = usize::from(*sets.get(6).ok_or(ODD)?) * 256 + usize::from(*sets.get(7).ok_or(ODD)?);
+        let parameters = sets.get(8..8 + length).ok_or(ODD)?.to_vec();
         let tkhd = find(track.inside, b"tkhd").ok_or(ODD)?.inside;
         let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
         let shape = tkhd.get(at..at + 44).ok_or(ODD)?.to_vec();
@@ -99,7 +107,7 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let at = if mdhd.first() == Some(&1) { 20 } else { 12 };
         let scale = number(mdhd, at).filter(|n| *n > 0).ok_or(ODD)?;
         let step = usual_step(find(table, b"stts").ok_or(ODD)?.inside).ok_or(ODD)?;
-        return Ok(Model { description: stsd.whole.to_vec(), shape, scale, step, camera: camera(data, table).ok_or(ODD)? });
+        return Ok(Model { description: stsd.whole.to_vec(), shape, scale, step, camera: camera(data, table).ok_or(ODD)?, parameters, reordered });
     }
     Err("has no video track".to_string())
 }
@@ -113,7 +121,7 @@ fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
         None => (find(table, b"co64")?.inside, true),
     };
     let count = number(sizes, 8)?;
-    let mut camera = Camera { largest: 0, largest_other: 0, heads: [false; 256], openings: [false; 256] };
+    let mut camera = Camera { largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false };
     // `run` is the line of `stsc` that says how many pictures lie in the chunk.
     let (mut picture, mut chunk, mut run) = (0u32, 0u32, 0usize);
     while picture < count {
@@ -143,7 +151,9 @@ fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
                     camera.largest = camera.largest.max(length as usize);
                     let second = *whole.get(inside + 5)?;
                     if second >= 128 {
-                        camera.openings[scan::opening(second) as usize] = true;
+                        camera.openings[scan::opening(second) as usize] |= scan::group(head);
+                    } else {
+                        camera.parts = true;
                     }
                 } else {
                     camera.largest_other = camera.largest_other.max(length as usize);
@@ -197,8 +207,20 @@ fn small(n: usize) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| "the recording is too long".to_string())
 }
 
+/// By how many pictures the film is late, so that no picture is shown before it is decoded, and the box `ctts`.
+fn delays(shown: &[usize], step: u32) -> Result<(u32, Vec<u8>), String> {
+    let late = shown.iter().enumerate().map(|(i, at)| i.saturating_sub(*at)).max().unwrap_or(0);
+    let mut lines = vec![0, small(shown.len())?];
+    for (i, at) in shown.iter().enumerate() {
+        let ticks = small(at + late - i)?.checked_mul(step).ok_or("the recording is too long")?;
+        lines.extend_from_slice(&[1, ticks]);
+    }
+    Ok((small(late)?, boxed(b"ctts", &[&words(&lines)])?))
+}
+
 /// What stands before and after the pictures in the new file. They lie between the two without a gap.
-pub fn wrap(model: &Model, sizes: &[usize], keys: &[bool]) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// `shown` is the place of each picture when they are shown, if that is not the order in which they are stored.
+pub fn wrap(model: &Model, sizes: &[usize], keys: &[bool], shown: Option<&[usize]>) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2avc1mp41"])?;
     let media = sizes.iter().fold(0usize, |n, s| n + s);
     head.extend_from_slice(&words(&[1]));
@@ -223,11 +245,23 @@ pub fn wrap(model: &Model, sizes: &[usize], keys: &[bool]) -> Result<(Vec<u8>, V
         }
     }
     let start = head.len() as u64;
+    let (late, ctts) = match shown {
+        Some(shown) => delays(shown, model.step)?,
+        None => (0, Vec::new()),
+    };
+    // Starts the film with its first picture, and not with the wait before it.
+    let edits = if late > 0 {
+        let from = late.checked_mul(model.step).ok_or_else(long)?;
+        boxed(b"edts", &[&boxed(b"elst", &[&words(&[0, 1, thousandths, from, 0x10000])])?])?
+    } else {
+        Vec::new()
+    };
     let stbl = boxed(
         b"stbl",
         &[
             &model.description,
             &boxed(b"stts", &[&words(&[0, 1, count, model.step])])?,
+            &ctts,
             &boxed(b"stss", &[&words(&[0, small(marks.len())?]), &words(&marks)])?,
             &boxed(b"stsc", &[&words(&[0, 1, 1, count, 1])])?,
             &boxed(b"stsz", &[&words(&[0, 0, count]), &words(&table)])?,
@@ -249,7 +283,7 @@ pub fn wrap(model: &Model, sizes: &[usize], keys: &[bool]) -> Result<(Vec<u8>, V
         ],
     )?;
     let tkhd = boxed(b"tkhd", &[&words(&[3, 0, 0, 1, 0, thousandths, 0, 0, 0, 0]), &model.shape])?;
-    let trak = boxed(b"trak", &[&tkhd, &mdia])?;
+    let trak = boxed(b"trak", &[&tkhd, &edits, &mdia])?;
     let mvhd = boxed(
         b"mvhd",
         &[

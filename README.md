@@ -48,7 +48,7 @@ The original recording is only read, and existing files are never overwritten.
 | H.264 video with sound in the same file | Supported, but the new file is silent |
 | Rotated phone videos | The rotation is taken from the reference. Not tested yet |
 | Variable frame rate | The average rate of the reference is used, so the speed may differ slightly |
-| B-frames, common in videos from editing programs | Not supported yet, refused with a message |
+| B-frames, common in videos from editing programs | Supported, also in interlaced videos |
 | H.265 / HEVC, common on recent phones | Not supported yet, refused with a message |
 | Recordings larger than the free memory | Not supported yet |
 
@@ -58,7 +58,8 @@ Data that never reached the storage cannot be recovered by any program.
 
 1. **Learn from the reference.** Read the decoder settings, the frame rate and what the pictures of this encoder look like.
 2. **Scan the recording.** Search its data for pictures. Sound can resemble a picture by chance, so candidates that hide others are rejected.
-3. **Write a new file.** Copy the pictures unchanged, from the first one where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
+3. **Restore the order.** Read from each picture when it is shown. With B-frames, that is not the order in which they are stored.
+4. **Write a new file.** Copy the pictures unchanged, from the first one where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
 
 ## What is proved
 
@@ -67,6 +68,8 @@ The scanner has contracts, in [`scan/src/lib.rt`](scan/src/lib.rt), that hold fo
 - Every picture that it reports lies inside the recording. None is empty, and no two overlap.
 - The bytes of a picture are copied exactly as they were recorded.
 - The scanner always finishes, and never panics.
+
+The reader of the H.264 headers, in [`h264/src/lib.rt`](h264/src/lib.rt), is proved to finish and never to panic, for any bytes. That the order it gives is right is only tested.
 
 The contracts do **not** promise that every picture is found, or that everything found is a picture. The [tests](#testing) cover that. The command-line program in [`cli/`](cli/src) has no contracts about its results; Rattle checks only that it is safe.
 
@@ -106,6 +109,7 @@ While you work on the code, this rechecks the proofs of the project alone, witho
 
 ```sh
 bazel run //scan:scan.dev
+bazel run //h264:h264.dev
 bazel run //cli:mp4_rescue.dev
 ```
 
@@ -140,11 +144,22 @@ fixtures/make.sh
 tests/rescue.py build/mp4-rescue
 ```
 
-They generate videos, cut them off so that they lose their index, and compare every rescued picture with the original, both its bytes and the decoded image. They also run the program on 400 randomly damaged files, none of which may crash it.
+They generate videos, cut them off so that they lose their index, and compare every rescued picture with the original, both its bytes and the decoded image. Some of the sound is changed to resemble pictures. They also run the program on 400 randomly damaged files, none of which may crash it.
+
+### Real videos
+
+Version 0.2.0 was also tried on 129 private H.264 videos from phones, editing programs and online services, each cut off at 80% and without its index. The video itself served as the reference, which is easier than a different one.
+
+| | |
+|---|---|
+| Videos with every whole picture back, in the right order | 108 of 129 |
+| Whole pictures missing in the other 21 | 19, of 173,054 in all videos |
+
+Where a picture is missing or a false one is left, a player may show a short disturbance.
 
 ## Roadmap
 
-- [ ] B-frames
+- [x] B-frames
 - [ ] Sound
 - [ ] H.265 / HEVC
 - [ ] Recordings larger than the memory
