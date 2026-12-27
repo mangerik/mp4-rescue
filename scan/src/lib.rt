@@ -152,12 +152,14 @@ fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<U
     Some(found)
 }
 
-/// The pictures from `from` on, in the order in which they were recorded.
+/// The pictures from `from` on, in the order in which they were recorded. There are none behind the end.
 pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Vec<Frame>
-    requires { from ≤ length data.now }
-    ensures { specs.Fits from result (length data.now) }
+    ensures { from ≤ length data.now → specs.Fits from result (length data.now) }
 {
     let mut frames = Vec::new();
+    if from > data.len() {
+        return frames;
+    }
     let mut at = from;
     // Where the picture that is being put together begins.
     let mut begin = from;
@@ -197,10 +199,17 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Vec<Frame>
     frames
 }
 
-/// The bytes of one picture, exactly as they were recorded.
-pub fn bytes(data: &[u8], frame: Frame) -> &[u8]
-    requires { frame.start + frame.size ≤ length data.now }
-    ensures { result.now ≡ specs.piece data.now frame }
+/// The bytes of one picture, exactly as they were recorded. None only if it doesn't lie in the recording.
+pub fn bytes(data: &[u8], frame: Frame) -> Option<&[u8]>
+    ensures {
+        elim result [
+          | None ↦ length data.now < frame.start + frame.size
+          | Some piece ↦ piece.now ≡ specs.piece data.now frame
+        ]
+    }
 {
-    data.split_at(frame.start).1.split_at(frame.size).0
+    if frame.start > data.len() || frame.size > data.len() - frame.start {
+        return None;
+    }
+    Some(data.split_at(frame.start).1.split_at(frame.size).0)
 }

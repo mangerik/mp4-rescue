@@ -78,7 +78,7 @@ fn rescue(request: &Request) -> Result<String, String> {
     let mut pieces: Vec<&[u8]> = Vec::with_capacity(frames.len() + 2);
     pieces.push(&head);
     for frame in frames {
-        pieces.push(scan::bytes(&broken, *frame));
+        pieces.push(scan::bytes(&broken, *frame).ok_or("a picture lies outside the recording")?);
     }
     pieces.push(&index);
     write(&request.output, &pieces)?;
