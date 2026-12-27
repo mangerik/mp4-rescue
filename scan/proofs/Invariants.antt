@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.scan.crate.given use hides_others-given, scan-given
+from Rattle.scan.specs use Fits
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub scan {𝓁} : scan-given {𝓁, _}
+scan = record {
+  scan = λ now.
+    Fits now.from now.frames now.begin × (now.begin ≤ now.at) × (now.at ≤ length now.data.now)
+      × (now.picture ≡ true → now.begin < now.at);
+  scan-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub hides_others {𝓁} : hides_others-given {𝓁, _}
+hides_others = record {
+  search = λ now. ⊤;
+  search-measure = λ now. now.to - now.at;
+}

@@ -1,0 +1,15 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.scan.types use Frame
+
+-- What one picture is in the recording.
+abbrev pub piece : List ℕ → Frame → List ℕ
+piece recording frame = take frame.size (drop frame.start recording)
+
+-- The pictures lie between `low` and `high`, one behind the other. None is empty and no two overlap.
+abbrev pub Fits : ℕ → List Frame → ℕ → Type 0
+Fits low [] high = low ≤ high
+Fits low (frame ∷ rest) high = (low ≤ frame.start) × (0 < frame.size) × Fits (frame.start + frame.size) rest high

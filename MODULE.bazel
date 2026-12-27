@@ -1,0 +1,5 @@
+"""Rescues MP4 recordings that lost their index."""
+
+module(name = "mp4_rescue", version = "0.1.0")
+
+bazel_dep(name = "rattle")

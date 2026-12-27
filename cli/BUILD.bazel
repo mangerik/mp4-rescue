@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "mp4_rescue",
+    o3 = True,
+    deps = [
+        "//scan",
+        "@rattle//library/std",
+    ],
+)

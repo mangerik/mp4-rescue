@@ -1,0 +1,206 @@
+//! Finds the H.264 pictures in the data of a recording that lost its index, and copies them.
+//!
+//! The recording may hold anything, so nothing in it is believed before it fits.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// One picture with the units that belong to it, such as its parameter sets. It lies in the recording as one piece.
+#[derive(Drop, Clone, Copy)]
+pub struct Frame {
+    pub start: usize,
+    pub size: usize,
+    /// Decoding can begin here.
+    pub key: bool,
+}
+
+/// One NAL unit with the four bytes before it that hold its length.
+#[derive(Drop, Clone, Copy)]
+struct Unit {
+    size: usize,
+    /// It holds a part of a picture.
+    picture: bool,
+    key: bool,
+    /// What comes from here on belongs to the next picture, if there is one already.
+    begins: bool,
+}
+
+/// What the units of one camera look like, learned from a healthy video.
+#[derive(Drop)]
+pub struct Camera {
+    /// No part of a picture is larger, without the four bytes of its length.
+    pub largest: usize,
+    /// The same for the other units, which are small.
+    pub largest_other: usize,
+    /// Which first bytes its units have. That byte holds the kind of the unit, and an encoder uses only a few.
+    pub heads: [bool; 256],
+    /// Which values `opening` has for the first parts of its pictures.
+    pub openings: [bool; 256],
+}
+
+/// The bits at the start of a picture that stay the same from one picture to the next, out of the byte behind the head.
+///
+/// The first bit says that it is the first part. Then come the type of the part and the number of its parameter set,
+/// both written with fewer bits the smaller they are. What follows counts pictures, so it is set to 0 here.
+pub fn opening(byte: u8) -> u8 {
+    if byte >= 192 {
+        byte / 32 * 32
+    } else if byte >= 160 {
+        byte / 8 * 8
+    } else if byte >= 144 {
+        byte / 2 * 2
+    } else {
+        byte
+    }
+}
+
+/// The unit at `at`, if the bytes there look like one that is whole.
+/// With `fresh`, no unit comes right before it, so a part of a picture has to be its first part.
+fn unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
+    requires { at ≤ length data.now }
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some found ↦ (0 < found.size) × (at + found.size ≤ length data.now)
+        ]
+    }
+{
+    let left = data.len() - at;
+    if left < 6 {
+        return None;
+    }
+    let high = data[at] as usize * 256 + data[at + 1] as usize;
+    let low = data[at + 2] as usize * 256 + data[at + 3] as usize;
+    let size = high * 65536 + low;
+    if size < 2 || size > left - 4 {
+        return None;
+    }
+    let head = data[at + 4];
+    if !camera.heads[head as usize] {
+        return None;
+    }
+    // The highest bit is always 0. The next two say whether other pictures need this one.
+    if head >= 128 {
+        return None;
+    }
+    let needed = head >= 32;
+    let kind = head % 32;
+    let picture = kind == 1 || kind == 5;
+    let second = data[at + 5];
+    let first = second >= 128;
+    if size > (if picture { camera.largest } else { camera.largest_other }) {
+        return None;
+    }
+    if picture && first && !camera.openings[opening(second) as usize] {
+        return None;
+    }
+    // Parameter sets and key pictures are always needed, notes and delimiters never.
+    let known = if kind == 1 {
+        true
+    } else if kind == 5 || kind == 7 || kind == 8 {
+        needed
+    } else if kind == 6 || kind == 9 {
+        !needed
+    } else {
+        false
+    };
+    if !known || (fresh && picture && !first) {
+        return None;
+    }
+    Some(Unit {
+        size: size + 4,
+        picture,
+        key: kind == 5,
+        begins: !picture || first,
+    })
+}
+
+/// Whether two units in a row begin somewhere after `from` and before `to`.
+///
+/// Bytes of sound can look like the length and the head of a unit. Such a false unit is usually large, and hides the
+/// real pictures behind it. Two in a row are hardly ever chance, and a real unit has none inside.
+fn hides_others(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
+    requires { (from < to) × (to ≤ length data.now) }
+{
+    let mut at = from + 1;
+    'search: while at < to {
+        if let Some(one) = unit(data, at, true, camera) {
+            let next = at + one.size;
+            if next < to && unit(data, next, false, camera).is_some() {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The unit at `at`, or None if it is likely that the bytes there only look like one.
+fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
+    requires { at ≤ length data.now }
+    ensures {
+        elim result [
+          | None ↦ ⊤
+          | Some found ↦ (0 < found.size) × (at + found.size ≤ length data.now)
+        ]
+    }
+{
+    let found = unit(data, at, fresh, camera)?;
+    if fresh && hides_others(data, at, at + found.size, camera) {
+        return None;
+    }
+    Some(found)
+}
+
+/// The pictures from `from` on, in the order in which they were recorded.
+pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Vec<Frame>
+    requires { from ≤ length data.now }
+    ensures { specs.Fits from result (length data.now) }
+{
+    let mut frames = Vec::new();
+    let mut at = from;
+    // Where the picture that is being put together begins.
+    let mut begin = from;
+    let mut picture = false;
+    let mut key = false;
+    'scan: while at < data.len() {
+        match likely_unit(data, at, begin == at, camera) {
+            None => {
+                if picture {
+                    frames.push(Frame { start: begin, size: at - begin, key });
+                }
+                at += 1;
+                begin = at;
+                picture = false;
+                key = false;
+            }
+            Some(found) => {
+                if picture && found.begins {
+                    frames.push(Frame { start: begin, size: at - begin, key });
+                    begin = at;
+                    picture = false;
+                    key = false;
+                }
+                if found.picture {
+                    picture = true;
+                }
+                if found.key {
+                    key = true;
+                }
+                at += found.size;
+            }
+        }
+    }
+    if picture {
+        frames.push(Frame { start: begin, size: at - begin, key });
+    }
+    frames
+}
+
+/// The bytes of one picture, exactly as they were recorded.
+pub fn bytes(data: &[u8], frame: Frame) -> &[u8]
+    requires { frame.start + frame.size ≤ length data.now }
+    ensures { result.now ≡ specs.piece data.now frame }
+{
+    data.split_at(frame.start).1.split_at(frame.size).0
+}

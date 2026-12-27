@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.scan.specs use Fits, piece
+from Rattle.scan.types use Frame
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- The room after the last picture may grow.
+pub fits-wider : (low : ℕ) (frames : List Frame) (mid high : ℕ) → Fits low frames mid → mid ≤ high → Fits low frames high
+fits-wider low [] mid high fits wider = omega
+fits-wider low (frame ∷ rest) mid high fits wider =
+  (fits.0, fits.1, fits-wider (frame.start + frame.size) rest mid high fits.2 wider)
+
+-- One more picture behind the others.
+pub fits-push : (low : ℕ) (frames : List Frame) (frame : Frame) (high : ℕ)
+  → Fits low frames frame.start → 0 < frame.size → frame.start + frame.size ≤ high → Fits low (frames ++ [ frame ]) high
+fits-push low [] frame high fits some within = (fits, some, within)
+fits-push low (first ∷ rest) frame high fits some within =
+  (fits.0, fits.1, fits-push (first.start + first.size) rest frame high fits.2 some within)
+
+pub ruleset default_tactic = (auto, fits-wider, fits-push)

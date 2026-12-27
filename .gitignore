@@ -1,0 +1,4 @@
+/bazel-*
+/.bazelrc.user
+/build/
+/fixtures/out/

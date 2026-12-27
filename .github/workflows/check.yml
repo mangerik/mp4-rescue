@@ -1,0 +1,36 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: rattle-tools/setup-rattle@d5a03439d1a164d01f1c1e18240df91b64705531 # v1.1.1
+        with:
+          version: 0.2.0
+          stdlib: true
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: ./build-unproved.sh
+      - run: fixtures/make.sh
+      - run: tests/rescue.py build/mp4-rescue
+
+  # Proves the standard library too, which takes long and much memory.
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: rattle-tools/setup-rattle@d5a03439d1a164d01f1c1e18240df91b64705531 # v1.1.1
+        with:
+          version: 0.2.0
+      - run: bazel build //scan //cli:mp4_rescue
