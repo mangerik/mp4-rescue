@@ -1,0 +1,77 @@
+//! Reads the numbers in the units of H.264 and H.265, which are written in bits. See ITU-T H.264, sections 7.2 and 9.1.
+//!
+//! The data may be damaged, so every function takes any bytes. All of them end and none panics.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// Reads a unit bit by bit, from the highest bit of each byte to the lowest.
+#[derive(Drop)]
+pub struct Bits {
+    bytes: Vec<u8>,
+    at: usize,
+    /// The next bit of the byte at `at`.
+    mask: u8,
+}
+
+impl Bits {
+    /// Leaves out the bytes that an encoder puts in so that the data never looks like the start of a unit: each 3
+    /// behind two zeros. No more than `most` bytes are read.
+    pub fn new(unit: &[u8], most: usize) -> Bits {
+        let mut bytes = Vec::new();
+        let mut zeros = 0u8;
+        let mut read = 0usize;
+        for &byte in unit {
+            if read >= most {
+                break;
+            }
+            read = read.wrapping_add(1);
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+            } else {
+                if byte != 0 {
+                    zeros = 0;
+                } else if zeros < 2 {
+                    zeros += 1;
+                }
+                bytes.push(byte);
+            }
+        }
+        Bits { bytes, at: 0, mask: 128 }
+    }
+
+    pub fn bit(&mut self) -> Option<bool> {
+        if self.at >= self.bytes.len() {
+            return None;
+        }
+        let set = self.bytes[self.at] & self.mask != 0;
+        if self.mask > 1 {
+            self.mask = self.mask / 2;
+        } else {
+            self.mask = 128;
+            self.at += 1;
+        }
+        Some(set)
+    }
+
+    /// A number of `count` bits.
+    pub fn number(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let bit = self.bit()?;
+            value = value.wrapping_mul(2).wrapping_add(if bit { 1 } else { 0 });
+        }
+        Some(value)
+    }
+
+    /// A number that is written with fewer bits the smaller it is, called ue(v) in the standard.
+    pub fn short(&mut self) -> Option<u32> {
+        for zeros in 0..32u32 {
+            if self.bit()? {
+                let rest = self.number(zeros)?;
+                return Some(1u32.wrapping_shl(zeros).wrapping_sub(1).wrapping_add(rest));
+            }
+        }
+        None
+    }
+}

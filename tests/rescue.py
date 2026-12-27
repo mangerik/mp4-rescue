@@ -119,7 +119,7 @@ def refuses(broken, reference, words):
 def survives_damage(seed):
     """Random damage may cost pictures, but the program must end by itself: with 0 or 1, never by a signal."""
     r = random.Random(seed)
-    source, healthy = [("broken-audio", "reference-audio"), ("broken-export", "reference-export")][seed // 2 % 2]
+    source, healthy = [("broken-audio", "reference-audio"), ("broken-export", "reference-export"), ("broken-hevc10", "reference-hevc10")][seed // 2 % 3]
     data = bytearray((fixtures / f"{source}.mp4").read_bytes()[: r.randrange(1, 200_000)])
     reference = bytearray((fixtures / f"{healthy}.mp4").read_bytes())
     for _ in range(r.randrange(1, 200)):
@@ -149,6 +149,9 @@ jobs = {
     "sound in mono": lambda: rescues("-mono"),
     "surround sound and pictures in parts": lambda: rescues("-surround"),
     "sound in another format": lambda: rescues("-other"),
+    "H.265": lambda: rescues("-hevc"),
+    "H.265 with 10 bits and pictures in parts": lambda: rescues("-hevc10"),
+    "H.265 and a reference that shows little": lambda: rescues("-hevc-poor"),
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),
 }

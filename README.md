@@ -13,6 +13,10 @@ It is written in [Rattle](https://github.com/anthropics/rattle), a Rust-like lan
 > [!WARNING]
 > This is experimental software, and Rattle itself is a research preview that has not been audited. Always keep your original recording.
 
+![Before: FFmpeg cannot open broken.mp4 and reports that the moov atom was not found. After: the pictures and the sound of rescued.mp4, and a map of where they lay in the broken file.](docs/before-after.png)
+
+<sub>From a real run on a generated video, drawn by [`docs/make-visual.py`](docs/make-visual.py).</sub>
+
 ## Contents
 
 - [Usage](#usage)
@@ -44,13 +48,14 @@ The original recording is only read, and existing files are never overwritten.
 
 | Feature | Status |
 |---|---|
-| H.264 video | Supported |
+| H.264 / AVC video | Supported |
 | AAC sound, mono to surround | Supported, also with the extensions of HE-AAC, which are not tested yet |
 | Other sound, such as PCM, or more than one sound track | Left out with a message. The pictures are still rescued |
 | Rotated phone videos | The rotation is taken from the reference. Not tested yet |
 | Variable frame rate, common on phones | The average rate is taken from the length of the sound, so pictures and sound stay together overall but may be briefly apart. Without sound, the average of the reference is used |
-| B-frames, common in videos from editing programs | Supported, also in interlaced videos |
-| H.265 / HEVC, common on recent phones | Not supported yet, refused with a message |
+| H.265 / HEVC video, common on recent phones | Supported, with 8 or 10 bits |
+| B-frames, common in videos from editing programs | Supported, for H.264 also in interlaced videos |
+| Other video, such as AV1 or ProRes | Refused with a message |
 | Recordings larger than the free memory | Not supported yet |
 
 Data that never reached the storage cannot be recovered by any program.
@@ -70,7 +75,7 @@ The scanner has contracts, in [`scan/src/lib.rt`](scan/src/lib.rt), that hold fo
 - The function that reads out a piece returns exactly the bytes that were recorded there.
 - The scanner always finishes, and never panics.
 
-The readers of the H.264 headers, in [`h264/src/lib.rt`](h264/src/lib.rt), and of AAC sound, in [`aac/src/lib.rt`](aac/src/lib.rt), are proved to finish and never to panic, for any bytes. That the order and the lengths they give are right is only tested.
+The readers of the picture headers, in [`h264/src/lib.rt`](h264/src/lib.rt) and [`h265/src/lib.rt`](h265/src/lib.rt), and of AAC sound, in [`aac/src/lib.rt`](aac/src/lib.rt), are proved to finish and never to panic, for any bytes. That the order and the lengths they give are right is only tested.
 
 The contracts do **not** promise that every picture is found, or that everything found is a picture. The [tests](#testing) cover that. The command-line program in [`cli/`](cli/src) has no contracts about its results; Rattle checks only that it is safe.
 
@@ -111,7 +116,9 @@ While you work on the code, this rechecks the proofs of the project alone, witho
 ```sh
 bazel run //aac:aac.dev
 bazel run //scan:scan.dev
+bazel run //bits:bits.dev
 bazel run //h264:h264.dev
+bazel run //h265:h265.dev
 bazel run //cli:mp4_rescue.dev
 ```
 
@@ -150,20 +157,20 @@ They generate videos, cut them off so that they lose their index, and compare ev
 
 ### Real videos
 
-Version 0.3.0 was also tried on 144 private H.264 videos, most of them from editing programs and online services. Each was cut off at 80% and lost its index.
+Version 0.4.0 was also tried on 150 private videos, most of them from editing programs and online services. Three are in H.265, the others in H.264. Each was cut off at 80% and lost its index.
 
-| Reference | Videos | Every whole picture back | Every whole frame of sound back |
-|---|---|---|---|
-| Another video with the same settings | 90 | 90 | 80 of 80 with sound |
-| The video itself, which is easier | 144 | 144 | 119 of 119 with sound |
+| Reference | Videos | Every whole picture and frame of sound back |
+|---|---|---|
+| Another video with the same settings | 92 | 92 |
+| The video itself, which is easier | 150 | 150 |
 
-The rules were adjusted while testing on these videos, so expect somewhat worse results on others. They were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
+The rules were adjusted while testing on these videos, so expect somewhat worse results on others. H.265 from the camera of a phone has not been tried yet. They were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
 
 ## Roadmap
 
 - [x] B-frames
 - [x] AAC sound
-- [ ] H.265 / HEVC
+- [x] H.265 / HEVC
 - [ ] Recordings larger than the memory
 
 Bug reports are welcome in the [issues](https://github.com/mangerik/mp4-rescue/issues). Please name the device or program that made the recording, and do not attach private videos.

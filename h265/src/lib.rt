@@ -1,0 +1,134 @@
+//! Reads from H.265 data in which order its pictures are shown. See ITU-T H.265, sections 7.3 and 8.3.1.
+//!
+//! The data may be damaged, so every function takes any bytes. All of them end and none panics.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use bits::Bits;
+
+/// What the parameter sets say that is needed to read the head of a picture.
+#[derive(Drop, Clone, Copy)]
+pub struct Sequence {
+    /// How many low bits of its place each picture has.
+    pub place_bits: u32,
+    separate_colours: bool,
+    /// Bits in the head of a picture that mean nothing yet.
+    extra_bits: u32,
+    /// Each picture says whether it is shown at all.
+    hidden: bool,
+}
+
+/// Where a picture stands among the others.
+#[derive(Drop, Clone, Copy)]
+pub struct Place {
+    /// The low bits.
+    pub low: u32,
+    /// The count starts again here.
+    pub restarts: bool,
+    /// The next picture is counted from this one.
+    pub counts: bool,
+}
+
+/// Reads a sequence and a picture parameter set, from their heads on.
+pub fn sequence(sequence_set: &[u8], picture_set: &[u8]) -> Option<Sequence> {
+    let mut bits = Bits::new(sequence_set, 4096);
+    bits.number(20)?;
+    let layers = bits.number(3)?;
+    bits.bit()?;
+    // The profile and the level of the whole, then of each layer that has its own.
+    bits.number(96)?;
+    let mut more = 0u32;
+    for _ in 0..layers {
+        if bits.bit()? {
+            more = more.wrapping_add(88);
+        }
+        if bits.bit()? {
+            more = more.wrapping_add(8);
+        }
+    }
+    if layers > 0 {
+        for _ in layers..8 {
+            bits.number(2)?;
+        }
+    }
+    bits.number(more)?;
+    bits.short()?;
+    let colours = bits.short()?;
+    let mut separate_colours = false;
+    if colours == 3 {
+        separate_colours = bits.bit()?;
+    }
+    bits.short()?;
+    bits.short()?;
+    if bits.bit()? {
+        for _ in 0..4u32 {
+            bits.short()?;
+        }
+    }
+    bits.short()?;
+    bits.short()?;
+    let places = bits.short()?;
+    if places > 12 {
+        return None;
+    }
+
+    let mut bits = Bits::new(picture_set, 64);
+    bits.number(16)?;
+    bits.short()?;
+    bits.short()?;
+    bits.bit()?;
+    let hidden = bits.bit()?;
+    let extra_bits = bits.number(3)?;
+    Some(Sequence { place_bits: places + 4, separate_colours, extra_bits, hidden })
+}
+
+/// The place of a picture, from its first part. None if it can't be read, or if this is another part.
+pub fn place(unit: &[u8], sequence: &Sequence) -> Option<Place> {
+    let mut bits = Bits::new(unit, 64);
+    let kind = bits.number(7)? % 64;
+    let layer = bits.number(9)? % 8;
+    if !bits.bit()? {
+        return None;
+    }
+    // Decoding can begin at these.
+    let key = kind >= 16 && kind < 24;
+    if key {
+        bits.bit()?;
+    }
+    bits.short()?;
+    bits.number(sequence.extra_bits)?;
+    bits.short()?;
+    if sequence.hidden {
+        bits.bit()?;
+    }
+    if sequence.separate_colours {
+        bits.number(2)?;
+    }
+    // Two of these kinds are always at place 0.
+    let low = if kind == 19 || kind == 20 { 0 } else { bits.number(sequence.place_bits)? };
+    // The kinds 6 to 9 are shown before a key picture that is stored before them. Even kinds are not needed by others.
+    let leading = kind >= 6 && kind < 10;
+    let alone = kind < 16 && kind % 2 == 0;
+    Some(Place { low, restarts: key && kind < 21, counts: layer == 1 && !leading && !alone })
+}
+
+/// The first unit that holds a part of a picture, without its length. `frame` holds units behind their lengths.
+pub fn first_part(frame: &[u8]) -> Option<&[u8]> {
+    let mut rest = frame;
+    'units: while rest.len() >= 5 {
+        let high = rest[0] as usize * 256 + rest[1] as usize;
+        let low = rest[2] as usize * 256 + rest[3] as usize;
+        let size = high * 65536 + low;
+        let behind = rest.split_at(4).1;
+        if size > behind.len() {
+            return None;
+        }
+        let (unit, next) = behind.split_at(size);
+        if behind[0] < 64 {
+            return Some(unit);
+        }
+        rest = next;
+    }
+    None
+}

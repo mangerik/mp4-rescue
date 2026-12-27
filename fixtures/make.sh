@@ -62,5 +62,16 @@ encode healthy-surround 12 testsrc2 0 noise -ac 6 -x264-params slices=4 &
 # Sound that this program does not know.
 encode reference-other 2 testsrc2 0 audio -c:a mp3 &
 encode healthy-other 6 testsrc2 0 audio -c:a mp3 &
+# H.265, as new phones record. Some of its key pictures come after pictures that are shown before them.
+hevc=(-c:v libx265 -tag:v hvc1)
+encode reference-hevc 2 testsrc2 3 noise "${hevc[@]}" -x265-params log-level=error &
+encode healthy-hevc 20 testsrc2 3 noise "${hevc[@]}" -x265-params log-level=error &
+# The other variant, with 10 bits, pictures in parts, parameter sets in between, and notes behind each picture.
+hevc=(-c:v libx265 -tag:v hev1 -pix_fmt yuv420p10le)
+encode reference-hevc10 2 testsrc2 3 audio "${hevc[@]}" -x265-params log-level=error:slices=3:repeat-headers=1:hash=1 &
+encode healthy-hevc10 10 testsrc2 3 audio "${hevc[@]}" -x265-params log-level=error:slices=3:repeat-headers=1:hash=1 &
+hevc=(-c:v libx265 -tag:v hvc1 -x265-params log-level=error:keyint=100:min-keyint=99:scenecut=100:open-gop=0)
+encode reference-hevc-poor 1 color 3 silence "${hevc[@]}" &
+encode healthy-hevc-poor 20 testsrc2 3 noise "${hevc[@]}" -vf "hue=b=-10:enable='lt(mod(t,6),3)'" -bsf:v dump_extra=freq=keyframe &
 wait
-for kind in "" -audio -noise -bframes -export -interlaced -uneven -poor -mono -surround -other; do cut_at "healthy$kind" "broken$kind" 70; done
+for kind in "" -audio -noise -bframes -export -interlaced -uneven -poor -mono -surround -other -hevc -hevc10 -hevc-poor; do cut_at "healthy$kind" "broken$kind" 70; done

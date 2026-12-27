@@ -75,7 +75,7 @@ fn rescue(request: &Request) -> Result<String, String> {
     let skipped = found.iter().take_while(|f| !f.key).count();
     let frames = &found[skipped..];
     if frames.is_empty() {
-        return Err(about_broken("no H.264 pictures were found"));
+        return Err(about_broken("no pictures were found that look like those of the healthy video"));
     }
     let sizes: Vec<usize> = frames.iter().map(|f| f.size).collect();
     let keys: Vec<bool> = frames.iter().map(|f| f.key).collect();
@@ -83,7 +83,7 @@ fn rescue(request: &Request) -> Result<String, String> {
     for frame in frames {
         pictures.push(scan::bytes(&broken, *frame).ok_or("a picture lies outside the recording")?);
     }
-    let shown = match order::shown(&model.parameters, &pictures, &keys) {
+    let shown = match order::shown(&model.sets, &pictures) {
         Ok(shown) => shown,
         // Without B-frames in the healthy video, it is likely that there are none here either.
         Err(_) if !model.reordered => None,

@@ -6,6 +6,7 @@ rattle_binary(
     deps = [
         "//aac",
         "//h264",
+        "//h265",
         "//scan",
         "@rattle//library/std",
     ],

@@ -1,4 +1,4 @@
-//! Finds the H.264 pictures and the AAC sound in the data of a recording that lost its index, and copies them.
+//! Finds the H.264 or H.265 pictures and the AAC sound in the data of a recording that lost its index, and copies them.
 //!
 //! The recording may hold anything, so nothing in it is believed before it fits.
 
@@ -33,9 +33,17 @@ struct Unit {
     begins: bool,
 }
 
+/// How the pictures are encoded.
+#[derive(Drop, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    H265,
+}
+
 /// What the units of one camera look like, learned from a healthy video.
 #[derive(Drop)]
 pub struct Camera {
+    pub codec: Codec,
     /// No part of a picture is larger, without the four bytes of its length.
     pub largest: usize,
     /// The same for the other units, which are small.
@@ -60,12 +68,42 @@ pub struct Sound {
     pub heads: [bool; 128],
 }
 
+/// The kind of a unit, out of its first byte.
+fn kind(codec: Codec, head: u8) -> u8 {
+    match codec {
+        Codec::H264 => head % 32,
+        Codec::H265 => head / 2 % 64,
+    }
+}
+
+/// Whether a unit with this first byte holds a part of a picture.
+pub fn holds_picture(codec: Codec, head: u8) -> bool {
+    let kind = kind(codec, head);
+    match codec {
+        Codec::H264 => kind == 1 || kind == 5,
+        Codec::H265 => kind < 32,
+    }
+}
+
+/// Whether decoding can begin at a picture with this first byte.
+fn is_key(codec: Codec, head: u8) -> bool {
+    let kind = kind(codec, head);
+    match codec {
+        Codec::H264 => kind == 5,
+        Codec::H265 => kind >= 16 && kind < 24,
+    }
+}
+
 /// Heads of pictures in three groups, as bits: key pictures, others that are needed, and those that are not.
 /// Each group begins in its own ways. A key picture is never a B-frame, for example.
-pub fn group(head: u8) -> u8 {
-    if head % 32 == 5 {
+pub fn group(codec: Codec, head: u8) -> u8 {
+    let needed = match codec {
+        Codec::H264 => head >= 32,
+        Codec::H265 => kind(codec, head) % 2 == 1,
+    };
+    if is_key(codec, head) {
         1
-    } else if head >= 32 {
+    } else if needed {
         2
     } else {
         4
@@ -76,16 +114,108 @@ pub fn group(head: u8) -> u8 {
 ///
 /// The first bit says that it is the first part. Then come the type of the part and the number of its parameter set,
 /// both written with fewer bits the smaller they are. What follows counts pictures, so it is set to 0 here.
-pub fn opening(byte: u8) -> u8 {
-    if byte >= 192 {
-        byte / 32 * 32
-    } else if byte >= 160 {
-        byte / 8 * 8
-    } else if byte >= 144 {
-        byte / 2 * 2
-    } else {
-        byte
+pub fn opening(codec: Codec, head: u8, byte: u8) -> u8 {
+    match codec {
+        Codec::H264 => {
+            if byte >= 192 {
+                byte / 32 * 32
+            } else if byte >= 160 {
+                byte / 8 * 8
+            } else if byte >= 144 {
+                byte / 2 * 2
+            } else {
+                byte
+            }
+        }
+        // Here the number comes before the type. Key pictures have one more bit in front of it.
+        Codec::H265 => {
+            if is_key(codec, head) {
+                byte / 4 * 4
+            } else if byte >= 224 {
+                224
+            } else if byte >= 192 {
+                byte / 8 * 8
+            } else {
+                byte
+            }
+        }
     }
+}
+
+/// What the first bytes of a unit say about it.
+#[derive(Drop, Clone, Copy)]
+struct Look {
+    picture: bool,
+    key: bool,
+    /// See `Unit`.
+    begins: bool,
+}
+
+/// What the unit at `at` seems to be, whatever its length. None if this camera makes no such units.
+fn look(data: &[u8], at: usize, camera: &Camera) -> Option<Look>
+    requires { at ≤ length data.now }
+{
+    if data.len() - at < 7 {
+        return None;
+    }
+    let head = data[at + 4];
+    // The highest bit is always 0.
+    if head >= 128 || !camera.heads[head as usize] {
+        return None;
+    }
+    let kind = kind(camera.codec, head);
+    let picture = holds_picture(camera.codec, head);
+    let key = is_key(camera.codec, head);
+    let second = match camera.codec {
+        Codec::H264 => data[at + 5],
+        Codec::H265 => {
+            // The other byte of the head: the number of the layer, which is 0 in ordinary videos, and one from 1 to 7.
+            if head % 2 == 1 || data[at + 5] == 0 || data[at + 5] >= 8 {
+                return None;
+            }
+            data[at + 6]
+        }
+    };
+    if picture {
+        let first = second >= 128;
+        if first && camera.openings[opening(camera.codec, head, second) as usize] & group(camera.codec, head) == 0 {
+            return None;
+        }
+        if !first && !camera.parts {
+            return None;
+        }
+        // In H.264, others always need a key picture.
+        if camera.codec == Codec::H264 && key && head < 32 {
+            return None;
+        }
+        return Some(Look { picture, key, begins: first });
+    }
+    let begins = match camera.codec {
+        // Parameter sets are always needed, notes and delimiters never. The next two bits say so.
+        Codec::H264 => {
+            if !((head >= 32 && (kind == 7 || kind == 8)) || (head < 32 && (kind == 6 || kind == 9))) {
+                return None;
+            }
+            true
+        }
+        // Parameter sets, delimiters and notes stand before a picture, but there are also notes that stand behind it.
+        Codec::H265 => {
+            if kind > 40 || kind == 36 || kind == 37 {
+                return None;
+            }
+            kind < 36 || kind == 39
+        }
+    };
+    Some(Look { picture, key, begins })
+}
+
+/// The number in the four bytes at `at`, which is the length of a unit.
+fn length_at(data: &[u8], at: usize) -> usize
+    requires { at + 4 ≤ length data.now }
+{
+    let high = data[at] as usize * 256 + data[at + 1] as usize;
+    let low = data[at + 2] as usize * 256 + data[at + 3] as usize;
+    high * 65536 + low
 }
 
 /// The unit at `at`, if the bytes there look like one that is whole.
@@ -99,57 +229,22 @@ fn unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
         ]
     }
 {
+    let found = look(data, at, camera)?;
     let left = data.len() - at;
-    if left < 6 {
+    if left < 7 {
         return None;
     }
-    let high = data[at] as usize * 256 + data[at + 1] as usize;
-    let low = data[at + 2] as usize * 256 + data[at + 3] as usize;
-    let size = high * 65536 + low;
+    let size = length_at(data, at);
     if size < 2 || size > left - 4 {
         return None;
     }
-    let head = data[at + 4];
-    if !camera.heads[head as usize] {
+    if size > (if found.picture { camera.largest } else { camera.largest_other }) {
         return None;
     }
-    // The highest bit is always 0. The next two say whether other pictures need this one.
-    if head >= 128 {
+    if fresh && !found.begins {
         return None;
     }
-    let needed = head >= 32;
-    let kind = head % 32;
-    let picture = kind == 1 || kind == 5;
-    let second = data[at + 5];
-    let first = second >= 128;
-    if size > (if picture { camera.largest } else { camera.largest_other }) {
-        return None;
-    }
-    if picture && first && camera.openings[opening(second) as usize] & group(head) == 0 {
-        return None;
-    }
-    if picture && !first && !camera.parts {
-        return None;
-    }
-    // Parameter sets and key pictures are always needed, notes and delimiters never.
-    let known = if kind == 1 {
-        true
-    } else if kind == 5 || kind == 7 || kind == 8 {
-        needed
-    } else if kind == 6 || kind == 9 {
-        !needed
-    } else {
-        false
-    };
-    if !known || (fresh && picture && !first) {
-        return None;
-    }
-    Some(Unit {
-        size: size + 4,
-        picture,
-        key: kind == 5,
-        begins: !picture || first,
-    })
+    Some(Unit { size: size + 4, picture: found.picture, key: found.key, begins: found.begins })
 }
 
 /// Whether two units in a row begin somewhere after `from` and before `to`, or three that lie apart.
@@ -205,7 +300,7 @@ fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<U
 {
     let found = unit(data, at, fresh, camera)?;
     // Notes and parameter sets stand before a picture, never alone.
-    if !found.picture && unit(data, at + found.size, true, camera).is_none() {
+    if !found.picture && found.begins && unit(data, at + found.size, true, camera).is_none() {
         return None;
     }
     if hides_others(data, at, at + found.size, camera) {
@@ -237,18 +332,22 @@ fn frame(data: &[u8], at: usize, sound: &Sound) -> Option<usize>
     Some(size)
 }
 
-/// Whether the unit at `at` may go on after the end of the recording.
-fn cut_off(data: &[u8], at: usize, camera: &Camera) -> bool
+/// Whether the unit at `at` is a later part of a picture and goes on after the end of the recording.
+fn torn(data: &[u8], at: usize, camera: &Camera) -> bool
     requires { at ≤ length data.now }
 {
     let left = data.len() - at;
-    if left < 6 {
-        return true;
+    if left < 7 {
+        return false;
     }
-    let high = data[at] as usize * 256 + data[at + 1] as usize;
-    let low = data[at + 2] as usize * 256 + data[at + 3] as usize;
-    let size = high * 65536 + low;
-    size > left - 4 && size <= camera.largest && camera.heads[data[at + 4] as usize]
+    let size = length_at(data, at);
+    if size <= left - 4 || size > camera.largest {
+        return false;
+    }
+    match look(data, at, camera) {
+        None => false,
+        Some(found) => found.picture && !found.begins,
+    }
 }
 
 /// Whether a picture seems to begin somewhere after `from` and before `to`.
@@ -324,8 +423,7 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
         match likely_unit(data, at, begin == at, camera) {
             None => {
                 // A picture of several parts is of no use if the recording ends in one of them.
-                let torn = data.len() - at >= 6 && data[at + 5] < 128 && cut_off(data, at, camera);
-                if picture && !(camera.parts && torn) {
+                if picture && !torn(data, at, camera) {
                     frames.push(Frame { start: begin, size: at - begin, key });
                 }
                 match likely_frame(data, at, !known, camera) {

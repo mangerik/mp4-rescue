@@ -1,6 +1,12 @@
 //! The few boxes of an MP4 file that a rescue needs. See ISO/IEC 14496-12.
 
-use scan::Camera;
+use scan::{Camera, Codec};
+
+/// The parameter sets that say how the pictures are counted.
+pub enum Sets {
+    H264 { sequence: Vec<u8> },
+    H265 { sequence: Vec<u8>, picture: Vec<u8> },
+}
 
 /// What the rescued file takes from the healthy one.
 pub struct Model {
@@ -15,8 +21,7 @@ pub struct Model {
     /// That time is not always the same, so the average of another recording may differ.
     pub uneven: bool,
     pub camera: Camera,
-    /// The first sequence parameter set, which says how the pictures are counted.
-    pub parameters: Vec<u8>,
+    pub sets: Sets,
     /// Its pictures are not stored in the order in which they are shown.
     pub reordered: bool,
     /// None if there is no sound, or none that can be rescued.
@@ -105,19 +110,12 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let reordered = find(table, b"ctts").is_some();
         let stsd = find(table, b"stsd").ok_or(ODD)?;
         let entry = stsd.inside.get(8..).and_then(|d| part(d, 0)).ok_or(ODD)?;
-        if entry.name != *b"avc1" {
-            return Err("is not in H.264 (avc1), the only kind that is supported yet".to_string());
-        }
-        let avcc = entry.inside.get(78..).and_then(|d| find(d, b"avcC")).ok_or(ODD)?;
-        if avcc.inside.get(4).map(|b| b & 3) != Some(3) {
-            return Err("stores the lengths of its units in an unusual way, which is not supported yet".to_string());
-        }
-        let sets = avcc.inside;
-        if reordered && sets.get(5).map(|b| b & 31) != Some(1) {
-            return Err("has several parameter sets for B-frames, which is not supported yet".to_string());
-        }
-        let length = usize::from(*sets.get(6).ok_or(ODD)?) * 256 + usize::from(*sets.get(7).ok_or(ODD)?);
-        let parameters = sets.get(8..8 + length).ok_or(ODD)?.to_vec();
+        let boxes = entry.inside.get(78..).ok_or(ODD)?;
+        let (codec, sets) = match &entry.name {
+            b"avc1" => (Codec::H264, h264_sets(find(boxes, b"avcC").ok_or(ODD)?.inside, reordered)?),
+            b"hvc1" | b"hev1" => (Codec::H265, h265_sets(find(boxes, b"hvcC").ok_or(ODD)?.inside, data, table)?),
+            _ => return Err("is not in H.264 or H.265, the only kinds that are supported yet".to_string()),
+        };
         let tkhd = find(track.inside, b"tkhd").ok_or(ODD)?.inside;
         let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
         let shape = tkhd.get(at..at + 44).ok_or(ODD)?.to_vec();
@@ -126,12 +124,23 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let scale = number(mdhd, at).filter(|n| *n > 0).ok_or(ODD)?;
         let steps = find(table, b"stts").ok_or(ODD)?.inside;
         let step = usual_step(steps).ok_or(ODD)?;
-        let mut camera = camera(data, table).ok_or(ODD)?;
+        let mut camera = camera(codec, data, table).ok_or(ODD)?;
         camera.sound = heard;
         // Some programs also write the parameter sets before key pictures, even if this video has them only here.
-        camera.heads[parameters.first().map_or(0, |head| usize::from(*head))] = true;
-        if let Some(head) = sets.get(8 + length + 3) {
-            camera.heads[usize::from(*head)] = true;
+        match &sets {
+            Sets::H264 { sequence } => {
+                camera.heads[sequence.first().map_or(0, |head| usize::from(*head))] = true;
+                if let Some(head) = find(boxes, b"avcC").and_then(|b| b.inside.get(8 + sequence.len() + 3)) {
+                    camera.heads[usize::from(*head)] = true;
+                }
+            }
+            Sets::H265 { .. } => {
+                // The last is a note, in which an encoder often tells its settings.
+                for kind in [32, 33, 34, 39] {
+                    camera.heads[kind * 2] = true;
+                }
+                camera.largest_other = camera.largest_other.max(4096);
+            }
         }
         return Ok(Model {
             description: stsd.whole.to_vec(),
@@ -140,13 +149,76 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
             step,
             uneven: uneven(steps, step),
             camera,
-            parameters,
+            sets,
             reordered,
             speech,
             sounds: sounds > 0,
         });
     }
     Err("has no video track".to_string())
+}
+
+const LENGTHS: &str = "stores the lengths of its units in an unusual way, which is not supported yet";
+
+fn h264_sets(avcc: &[u8], reordered: bool) -> Result<Sets, String> {
+    const ODD: &str = "is not a healthy MP4 video";
+    if avcc.get(4).map(|b| b & 3) != Some(3) {
+        return Err(LENGTHS.to_string());
+    }
+    if reordered && avcc.get(5).map(|b| b & 31) != Some(1) {
+        return Err("has several parameter sets for B-frames, which is not supported yet".to_string());
+    }
+    let length = usize::from(*avcc.get(6).ok_or(ODD)?) * 256 + usize::from(*avcc.get(7).ok_or(ODD)?);
+    Ok(Sets::H264 { sequence: avcc.get(8..8 + length).ok_or(ODD)?.to_vec() })
+}
+
+fn h265_sets(hvcc: &[u8], data: &[u8], table: &[u8]) -> Result<Sets, String> {
+    if hvcc.get(21).map(|b| b & 3) != Some(3) {
+        return Err(LENGTHS.to_string());
+    }
+    let listed = |kind| listed_set(hvcc, kind);
+    let (sequence, picture) = (listed(33), listed(34));
+    if let (Some(sequence), Some(picture)) = (sequence, picture) {
+        return Ok(Sets::H265 { sequence: sequence.to_vec(), picture: picture.to_vec() });
+    }
+    // In the variant `hev1` they may only stand before the pictures.
+    let first = pieces(data, table).and_then(|p| p.first().copied()).unwrap_or(&[]);
+    let inside = |kind| units(first).find(|u| u.first().is_some_and(|head| head >> 1 == kind));
+    match (inside(33), inside(34)) {
+        (Some(sequence), Some(picture)) => Ok(Sets::H265 { sequence: sequence.to_vec(), picture: picture.to_vec() }),
+        _ => Err("has no parameter sets".to_string()),
+    }
+}
+
+/// The first parameter set of this kind in the box `hvcC`.
+fn listed_set(hvcc: &[u8], kind: u8) -> Option<&[u8]> {
+    let two = |at: usize| Some(usize::from(*hvcc.get(at)?) << 8 | usize::from(*hvcc.get(at + 1)?));
+    let mut at = 23;
+    for _ in 0..*hvcc.get(22)? {
+        let found = hvcc.get(at)? & 63;
+        let count = two(at + 1)?;
+        at += 3;
+        for _ in 0..count {
+            let size = two(at)?;
+            let set = hvcc.get(at + 2..at + 2 + size)?;
+            if found == kind {
+                return Some(set);
+            }
+            at += 2 + size;
+        }
+    }
+    None
+}
+
+/// The units of a picture without their lengths, as far as they are whole.
+fn units(picture: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = picture;
+    std::iter::from_fn(move || {
+        let size = number(rest, 0)? as usize;
+        let unit = rest.get(4..)?.get(..size)?;
+        rest = &rest[4 + size..];
+        Some(unit)
+    })
 }
 
 /// The bytes of each picture or each frame of sound of one track. None if its tables do not fit together.
@@ -189,31 +261,39 @@ fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
 }
 
 /// Looks at every unit of the healthy video. None if its tables do not fit together.
-fn camera(data: &[u8], table: &[u8]) -> Option<Camera> {
-    let mut camera = Camera { largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false, sound: None };
+fn camera(codec: Codec, data: &[u8], table: &[u8]) -> Option<Camera> {
+    let mut camera = Camera { codec, largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false, sound: None };
     for whole in pieces(data, table)? {
-        let mut inside = 0;
-        while let Some(length) = number(whole, inside) {
-            let head = *whole.get(inside + 4)?;
-            camera.heads[head as usize] = true;
-            if matches!(head & 31, 1 | 5) {
-                camera.largest = camera.largest.max(length as usize);
-                let second = *whole.get(inside + 5)?;
+        for unit in units(whole) {
+            let head = *unit.first()?;
+            camera.heads[usize::from(head)] = true;
+            if scan::holds_picture(codec, head) {
+                camera.largest = camera.largest.max(unit.len());
+                let second = *unit.get(if codec == Codec::H264 { 1 } else { 2 })?;
                 if second >= 128 {
-                    camera.openings[scan::opening(second) as usize] |= scan::group(head);
+                    camera.openings[usize::from(scan::opening(codec, head, second))] |= scan::group(codec, head);
                 } else {
                     camera.parts = true;
                 }
             } else {
-                camera.largest_other = camera.largest_other.max(length as usize);
+                camera.largest_other = camera.largest_other.max(unit.len());
             }
-            inside += 4 + length as usize;
         }
     }
     // Where the scene changes, a picture may be stored like a key picture without being one. A short video has none.
-    for groups in &mut camera.openings {
-        if *groups & 1 != 0 {
-            *groups |= 2;
+    match codec {
+        Codec::H264 => {
+            for groups in &mut camera.openings {
+                if *groups & 1 != 0 {
+                    *groups |= 2;
+                }
+            }
+        }
+        // Key pictures begin differently here, so this allows each type of picture with the first parameter set.
+        Codec::H265 => {
+            for opening in [0xd0, 0xd8, 0xe0] {
+                camera.openings[opening] |= 6;
+            }
         }
     }
     // The healthy video may show something plain, whose pictures are small.
@@ -492,7 +572,7 @@ pub struct Film<'a> {
 /// What stands before and after the pictures and the sound in the new file. They lie between the two without a gap.
 /// `order` says of each piece whether it is sound.
 pub fn wrap(model: &Model, film: &Film<'_>, sounds: &[usize], order: &[bool]) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2avc1mp41"])?;
+    let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), if model.camera.codec == Codec::H264 { b"isomiso2avc1mp41" } else { b"isomiso2iso6mp41" }])?;
     let media = film.sizes.iter().chain(sounds).fold(0usize, |n, s| n + s);
     head.extend_from_slice(&words(&[1]));
     head.extend_from_slice(b"mdat");
