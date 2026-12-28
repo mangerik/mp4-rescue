@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as folder:
     broken.write_bytes(data[: len(data) * 7 // 10])
     told = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", "broken.mp4"], cwd=folder, capture_output=True, text=True).stderr
     error = [line.split("] ")[-1] for line in told.splitlines() if "moov" in line or "Invalid data" in line][:2]
-    report = run(program, broken, "--reference", reference, "--output", rescued).decode().replace(str(rescued), "rescued.mp4").splitlines()
+    report = run(program, broken, "--reference", reference, "--output", rescued).decode().replace(str(rescued), "rescued.mp4").split("\n\n")[0].splitlines()  # without the advice below it
 
     # Where the rescued pieces lie in the broken file.
     lost, saved = broken.read_bytes(), rescued.read_bytes()

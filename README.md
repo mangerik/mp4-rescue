@@ -42,6 +42,8 @@ mp4-rescue broken.mp4 --reference healthy.mp4 --output rescued.mp4
 
 The reference is needed because the lost index also held the settings for decoding. If you have no such video, record a few seconds with the same device.
 
+**If the rescued pictures look garbled**, try another reference before you give up. It must have the same picture size, so hold the device the same way as in the lost recording, upright or sideways. Some apps swap width and height when the device is turned. The program takes the size from the reference and cannot tell when it is the wrong one.
+
 The original recording is only read, and existing files are never overwritten.
 
 ## Supported recordings

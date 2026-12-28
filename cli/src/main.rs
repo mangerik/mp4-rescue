@@ -14,6 +14,10 @@ BROKEN     the recording that does not open. It is only read, never changed.
 HEALTHY    a video that opens, from the same device or program with the same settings.
 RESCUED    the new file. It must not exist yet.";
 
+/// The size of the pictures comes from the healthy video, and nothing in the recording shows that it is another one.
+const ADVICE: &str = "If the pictures look garbled, try another healthy video: one with the same picture size,
+recorded with the device held the same way, upright or sideways.";
+
 struct Request {
     broken: String,
     reference: String,
@@ -175,6 +179,8 @@ fn fill(file: &File, model: &mp4::Model, broken: &mut Source, start: u64, output
         None if model.sounds => report.push_str("\nthe sound is in a format that is not supported yet, so it is left out"),
         None => {}
     }
+    report.push_str("\n\n");
+    report.push_str(ADVICE);
     Ok(report)
 }
 

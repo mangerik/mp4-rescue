@@ -34,6 +34,8 @@ cut_at() { # SOURCE TARGET PERCENT
 
 encode reference 2 testsrc2 0 &
 encode healthy 6 testsrc2 0 &
+# As when the device was held the other way: the same settings, but width and height are swapped.
+encode reference-upright 2 testsrc2 0 audio -vf scale=360:640 &
 encode reference-audio 2 testsrc2 0 audio &
 encode healthy-audio 6 testsrc2 0 audio &
 encode reference-noise 3 testsrc2 0 noise &

@@ -116,6 +116,22 @@ def rescues(kind, trapped=False):
     return f"{len(got)} of {len(whole)} whole pictures and {len(sound)} of {len(whole_sound)} frames of sound, the same when decoded"
 
 
+def advises():
+    """With a reference of another picture size everything is found, but it does not decode. So the program must say what to try."""
+    broken, output = fixtures / "broken-audio.mp4", work / "upright.mp4"
+    done = run(broken, fixtures / "reference-upright.mp4", output)
+    assert done.returncode == 0 and "look garbled" in done.stdout and "same picture size" in done.stdout, (done.stdout, done.stderr)
+    healthy, ends = packets(fixtures / "healthy-audio.mp4")
+    whole = [p for p, end in zip(healthy, ends) if end <= broken.stat().st_size]
+    got, _ = packets(output)
+    assert got == whole, f"{len(got)} pictures instead of {len(whole)}, or other bytes"
+    try:
+        pictures(output)
+    except AssertionError:
+        return "it says what to try"
+    raise AssertionError("the pictures decode, so this shows nothing")
+
+
 def stays_small():
     broken = fixtures / "broken-large.mp4"
     held, size = most_memory(broken, fixtures / "reference-large.mp4", work / "small.mp4") >> 20, broken.stat().st_size >> 20
@@ -168,6 +184,7 @@ jobs = {
     "H.265 with 10 bits and pictures in parts": lambda: rescues("-hevc10"),
     "H.265 and a reference that shows little": lambda: rescues("-hevc-poor"),
     "a very high bit rate": lambda: rescues("-large"),
+    "a reference of another picture size": advises,
     "a recording larger than what it holds in memory": stays_small,
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),
