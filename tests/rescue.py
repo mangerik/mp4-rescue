@@ -17,6 +17,14 @@ def run(broken, reference, output):
     return subprocess.run([program, broken, "--reference", reference, "--output", output], capture_output=True, text=True, timeout=30)
 
 
+def most_memory(broken, reference, output):
+    """The most memory that the program holds at any time, in bytes. A small program in between starts it, because Linux
+    counts what the starting program holds too."""
+    code = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, stdout=2); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+    words = [sys.executable, "-c", code, program, broken, "--reference", reference, "--output", output]
+    return int(subprocess.run(words, capture_output=True, text=True, check=True, timeout=60).stdout) * 1024
+
+
 def packets(path, kind="v"):
     """The bytes of each picture or frame of sound, where ffprobe says that they lie."""
     out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind, "-show_packets", "-of", "json", path])
@@ -108,6 +116,13 @@ def rescues(kind, trapped=False):
     return f"{len(got)} of {len(whole)} whole pictures and {len(sound)} of {len(whole_sound)} frames of sound, the same when decoded"
 
 
+def stays_small():
+    broken = fixtures / "broken-large.mp4"
+    held, size = most_memory(broken, fixtures / "reference-large.mp4", work / "small.mp4") >> 20, broken.stat().st_size >> 20
+    assert held < size * 2 // 3, f"{held} MB of memory for a recording of {size} MB"
+    return f"{held} MB of memory for a recording of {size} MB"
+
+
 def refuses(broken, reference, words):
     output = work / f"refused-{hashlib.md5(words.encode()).hexdigest()}.mp4"
     done = run(broken, reference, output)
@@ -152,6 +167,8 @@ jobs = {
     "H.265": lambda: rescues("-hevc"),
     "H.265 with 10 bits and pictures in parts": lambda: rescues("-hevc10"),
     "H.265 and a reference that shows little": lambda: rescues("-hevc-poor"),
+    "a very high bit rate": lambda: rescues("-large"),
+    "a recording larger than what it holds in memory": stays_small,
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),
 }

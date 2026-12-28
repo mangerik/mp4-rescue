@@ -1,5 +1,6 @@
 //! The few boxes of an MP4 file that a rescue needs. See ISO/IEC 14496-12.
 
+use crate::source::Source;
 use scan::{Camera, Codec};
 
 /// The parameter sets that say how the pictures are counted.
@@ -76,31 +77,71 @@ fn find<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<Part<'a>> {
     parts(data).into_iter().find(|p| p.name == *name)
 }
 
-pub fn has_index(data: &[u8]) -> bool {
-    find(data, b"moov").is_some()
+/// Where a box of the whole file lies, without its head.
+struct Outer {
+    name: [u8; 4],
+    start: u64,
+    size: u64,
 }
 
-/// Where the pictures and the sound begin. Without the box `mdat` the whole file is searched.
-pub fn media_start(data: &[u8]) -> usize {
-    find(data, b"mdat").map_or(0, |p| p.start)
+/// The boxes that the whole file is made of. In a damaged file they may be anything, so there is a limit.
+fn outer(source: &mut Source) -> Vec<Outer> {
+    let mut found = Vec::new();
+    let mut at = 0u64;
+    while found.len() < 10_000 {
+        let left = source.size - at;
+        let Some(head) = source.bytes(at, left.min(16) as usize) else { break };
+        let (Some(short), Some(n)) = (number(head, 0), head.get(4..8)) else { break };
+        let name = [n[0], n[1], n[2], n[3]];
+        let (whole, skip) = match short {
+            0 => (left, 8),
+            1 => match (number(head, 8), number(head, 12)) {
+                (Some(high), Some(low)) => (u64::from(high) << 32 | u64::from(low), 16),
+                _ => break,
+            },
+            _ => (u64::from(short), 8),
+        };
+        if whole < skip || left < skip {
+            break;
+        }
+        // If it says that it goes on after the end, it ends there.
+        let whole = whole.min(left);
+        found.push(Outer { name, start: at + skip, size: whole - skip });
+        at += whole;
+    }
+    found
 }
 
-pub fn model(data: &[u8]) -> Result<Model, String> {
+/// Where the pictures and the sound of a recording begin. Without the box `mdat` the whole file is searched.
+/// None if the recording still has its index.
+pub fn media_start(source: &mut Source) -> Option<u64> {
+    let boxes = outer(source);
+    if boxes.iter().any(|b| b.name == *b"moov") {
+        return None;
+    }
+    Some(boxes.iter().find(|b| b.name == *b"mdat").map_or(0, |b| b.start))
+}
+
+pub fn model(source: &mut Source) -> Result<Model, String> {
     const ODD: &str = "is not a healthy MP4 video";
-    let moov = find(data, b"moov").ok_or(ODD)?;
+    let place = outer(source).into_iter().find(|b| b.name == *b"moov").ok_or(ODD)?;
+    // Even for a day of video, the index is much smaller.
+    let size = usize::try_from(place.size).ok().filter(|size| *size <= 1 << 30).ok_or(ODD)?;
+    let mut moov = Vec::with_capacity(size);
+    source.append(place.start, size, &mut moov)?;
     let (mut speech, mut heard, mut sounds) = (None, None, 0);
-    for track in parts(moov.inside).into_iter().filter(|p| p.name == *b"trak") {
+    for track in parts(&moov).into_iter().filter(|p| p.name == *b"trak") {
         let Some(mdia) = find(track.inside, b"mdia") else { continue };
         if find(mdia.inside, b"hdlr").and_then(|h| h.inside.get(8..12)) == Some(b"soun".as_slice()) {
             sounds += 1;
-            (speech, heard) = sound(data, mdia.inside, track.inside).unzip();
+            (speech, heard) = sound(source, mdia.inside, track.inside).unzip();
         }
     }
     // The frames of two tracks can't be told apart.
     if sounds > 1 {
         (speech, heard) = (None, None);
     }
-    for track in parts(moov.inside).into_iter().filter(|p| p.name == *b"trak") {
+    for track in parts(&moov).into_iter().filter(|p| p.name == *b"trak") {
         let Some(mdia) = find(track.inside, b"mdia") else { continue };
         let Some(hdlr) = find(mdia.inside, b"hdlr") else { continue };
         if hdlr.inside.get(8..12) != Some(b"vide".as_slice()) {
@@ -113,7 +154,7 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let boxes = entry.inside.get(78..).ok_or(ODD)?;
         let (codec, sets) = match &entry.name {
             b"avc1" => (Codec::H264, h264_sets(find(boxes, b"avcC").ok_or(ODD)?.inside, reordered)?),
-            b"hvc1" | b"hev1" => (Codec::H265, h265_sets(find(boxes, b"hvcC").ok_or(ODD)?.inside, data, table)?),
+            b"hvc1" | b"hev1" => (Codec::H265, h265_sets(find(boxes, b"hvcC").ok_or(ODD)?.inside, source, table)?),
             _ => return Err("is not in H.264 or H.265, the only kinds that are supported yet".to_string()),
         };
         let tkhd = find(track.inside, b"tkhd").ok_or(ODD)?.inside;
@@ -124,7 +165,7 @@ pub fn model(data: &[u8]) -> Result<Model, String> {
         let scale = number(mdhd, at).filter(|n| *n > 0).ok_or(ODD)?;
         let steps = find(table, b"stts").ok_or(ODD)?.inside;
         let step = usual_step(steps).ok_or(ODD)?;
-        let mut camera = camera(codec, data, table).ok_or(ODD)?;
+        let mut camera = camera(codec, source, table).ok_or(ODD)?;
         camera.sound = heard;
         // Some programs also write the parameter sets before key pictures, even if this video has them only here.
         match &sets {
@@ -172,7 +213,7 @@ fn h264_sets(avcc: &[u8], reordered: bool) -> Result<Sets, String> {
     Ok(Sets::H264 { sequence: avcc.get(8..8 + length).ok_or(ODD)?.to_vec() })
 }
 
-fn h265_sets(hvcc: &[u8], data: &[u8], table: &[u8]) -> Result<Sets, String> {
+fn h265_sets(hvcc: &[u8], source: &mut Source, table: &[u8]) -> Result<Sets, String> {
     if hvcc.get(21).map(|b| b & 3) != Some(3) {
         return Err(LENGTHS.to_string());
     }
@@ -182,7 +223,8 @@ fn h265_sets(hvcc: &[u8], data: &[u8], table: &[u8]) -> Result<Sets, String> {
         return Ok(Sets::H265 { sequence: sequence.to_vec(), picture: picture.to_vec() });
     }
     // In the variant `hev1` they may only stand before the pictures.
-    let first = pieces(data, table).and_then(|p| p.first().copied()).unwrap_or(&[]);
+    let first = pieces(source.size, table).and_then(|p| p.first().copied());
+    let first = first.and_then(|(at, size)| source.bytes(at, size)).unwrap_or(&[]);
     let inside = |kind| units(first).find(|u| u.first().is_some_and(|head| head >> 1 == kind));
     match (inside(33), inside(34)) {
         (Some(sequence), Some(picture)) => Ok(Sets::H265 { sequence: sequence.to_vec(), picture: picture.to_vec() }),
@@ -221,8 +263,9 @@ fn units(picture: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// The bytes of each picture or each frame of sound of one track. None if its tables do not fit together.
-fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
+/// Where each picture or each frame of sound of one track lies, and its size. None if its tables do not fit together
+/// or to a file of this size.
+fn pieces(file: u64, table: &[u8]) -> Option<Vec<(u64, usize)>> {
     let sizes = find(table, b"stsz")?.inside;
     let runs = find(table, b"stsc")?.inside;
     let (chunks, wide) = match find(table, b"stco") {
@@ -239,9 +282,9 @@ fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
         }
         let mut at = if wide {
             let line = 8 + chunk as usize * 8;
-            (number(chunks, line)? as usize) << 32 | number(chunks, line + 4)? as usize
+            u64::from(number(chunks, line)?) << 32 | u64::from(number(chunks, line + 4)?)
         } else {
-            number(chunks, 8 + chunk as usize * 4)? as usize
+            u64::from(number(chunks, 8 + chunk as usize * 4)?)
         };
         for _ in 0..number(runs, 8 + run * 12 + 4)? {
             if piece == count {
@@ -251,8 +294,9 @@ fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
                 0 => number(sizes, 12 + piece as usize * 4)?,
                 same => same,
             } as usize;
-            found.push(data.get(at..at.checked_add(size)?)?);
-            at += size;
+            let end = at.checked_add(size as u64).filter(|end| *end <= file)?;
+            found.push((at, size));
+            at = end;
             piece += 1;
         }
         chunk += 1;
@@ -261,9 +305,10 @@ fn pieces<'a>(data: &'a [u8], table: &[u8]) -> Option<Vec<&'a [u8]>> {
 }
 
 /// Looks at every unit of the healthy video. None if its tables do not fit together.
-fn camera(codec: Codec, data: &[u8], table: &[u8]) -> Option<Camera> {
+fn camera(codec: Codec, source: &mut Source, table: &[u8]) -> Option<Camera> {
     let mut camera = Camera { codec, largest: 0, largest_other: 0, heads: [false; 256], openings: [0; 256], parts: false, sound: None };
-    for whole in pieces(data, table)? {
+    for (at, size) in pieces(source.size, table)? {
+        let whole = source.bytes(at, size)?;
         for unit in units(whole) {
             let head = *unit.first()?;
             camera.heads[usize::from(head)] = true;
@@ -299,6 +344,8 @@ fn camera(codec: Codec, data: &[u8], table: &[u8]) -> Option<Camera> {
     // The healthy video may show something plain, whose pictures are small.
     camera.largest = camera.largest.saturating_mul(16).max(1 << 20);
     camera.largest_other = camera.largest_other.saturating_mul(4).max(1024);
+    // The scanner looks ahead by the larger one.
+    camera.largest = camera.largest.max(camera.largest_other);
     Some(camera)
 }
 
@@ -370,13 +417,14 @@ pub struct Speech {
 }
 
 /// Reads all the sound of the healthy video, to be sure that its frames can be told apart.
-fn sound(data: &[u8], mdia: &[u8], track: &[u8]) -> Option<(Speech, scan::Sound)> {
+fn sound(source: &mut Source, mdia: &[u8], track: &[u8]) -> Option<(Speech, scan::Sound)> {
     let table = find(find(mdia, b"minf")?.inside, b"stbl")?.inside;
     let stsd = find(table, b"stsd")?;
     let format = format(&part(stsd.inside.get(8..)?, 0)?)?;
     let mut sound = scan::Sound { format, largest: 0, heads: [false; 128] };
-    let frames = pieces(data, table)?;
-    for frame in &frames {
+    let frames = pieces(source.size, table)?;
+    for (at, size) in &frames {
+        let frame = source.bytes(*at, *size)?;
         if aac::size(frame, format) != Some(frame.len()) {
             return None;
         }
@@ -569,19 +617,22 @@ pub struct Film<'a> {
     pub left_out: usize,
 }
 
-/// What stands before and after the pictures and the sound in the new file. They lie between the two without a gap.
-/// `order` says of each piece whether it is sound.
-pub fn wrap(model: &Model, film: &Film<'_>, sounds: &[usize], order: &[bool]) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// What stands before the pictures and the sound in the new file. It has the same length for any size of those.
+pub fn head(model: &Model, media: u64) -> Result<Vec<u8>, String> {
     let mut head = boxed(b"ftyp", &[b"isom", &words(&[0x200]), if model.camera.codec == Codec::H264 { b"isomiso2avc1mp41" } else { b"isomiso2iso6mp41" }])?;
-    let media = film.sizes.iter().chain(sounds).fold(0usize, |n, s| n + s);
     head.extend_from_slice(&words(&[1]));
     head.extend_from_slice(b"mdat");
-    head.extend_from_slice(&(media as u64 + 16).to_be_bytes());
+    head.extend_from_slice(&(media + 16).to_be_bytes());
+    Ok(head)
+}
 
+/// The index, which stands behind the pictures and the sound. They lie from `start` on without a gap.
+/// `order` says of each piece whether it is sound.
+pub fn index(model: &Model, film: &Film<'_>, sounds: &[usize], order: &[bool], start: u64) -> Result<Vec<u8>, String> {
     // Pieces of the same kind in a row make a chunk.
     let mut chunks: [Vec<Chunk>; 2] = [Vec::new(), Vec::new()];
     let mut sizes = [film.sizes.iter(), sounds.iter()];
-    let mut at = head.len() as u64;
+    let mut at = start;
     let mut before = None;
     for sound in order {
         let kind = usize::from(*sound);
@@ -674,5 +725,5 @@ pub fn wrap(model: &Model, film: &Film<'_>, sounds: &[usize], order: &[bool]) ->
             &words(&[0, 0, 0, 0, 0, 0, 3]),
         ],
     )?;
-    Ok((head, boxed(b"moov", &[&mvhd, &tracks])?))
+    boxed(b"moov", &[&mvhd, &tracks])
 }

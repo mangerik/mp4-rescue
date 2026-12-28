@@ -73,5 +73,8 @@ encode healthy-hevc10 10 testsrc2 3 audio "${hevc[@]}" -x265-params log-level=er
 hevc=(-c:v libx265 -tag:v hvc1 -x265-params log-level=error:keyint=100:min-keyint=99:scenecut=100:open-gop=0)
 encode reference-hevc-poor 1 color 3 silence "${hevc[@]}" &
 encode healthy-hevc-poor 20 testsrc2 3 noise "${hevc[@]}" -vf "hue=b=-10:enable='lt(mod(t,6),3)'" -bsf:v dump_extra=freq=keyframe &
+# Larger than what is held in memory at once.
+encode reference-large 1 testsrc2 2 noise -vf noise=alls=40:allf=t -preset ultrafast -qp 6 &
+encode healthy-large 20 testsrc2 2 noise -vf noise=alls=40:allf=t -preset ultrafast -qp 6 &
 wait
-for kind in "" -audio -noise -bframes -export -interlaced -uneven -poor -mono -surround -other -hevc -hevc10 -hevc-poor; do cut_at "healthy$kind" "broken$kind" 70; done
+for kind in "" -audio -noise -bframes -export -interlaced -uneven -poor -mono -surround -other -hevc -hevc10 -hevc-poor -large; do cut_at "healthy$kind" "broken$kind" 70; done

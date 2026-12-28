@@ -20,6 +20,10 @@ pub struct Frame {
 pub struct Found {
     pub pictures: Vec<Frame>,
     pub sounds: Vec<Frame>,
+    /// Everything before this has been searched. The next search goes on here.
+    pub end: usize,
+    /// Whether the bytes right before `end` could be read. The next search needs to know.
+    pub known: bool,
 }
 
 /// One NAL unit with the four bytes before it that hold its length.
@@ -247,17 +251,19 @@ fn unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
     Some(Unit { size: size + 4, picture: found.picture, key: found.key, begins: found.begins })
 }
 
-/// Whether two units in a row begin somewhere after `from` and before `to`, or three that lie apart.
+/// Whether two units in a row begin somewhere after `from` and before `to`, or several that lie apart.
 ///
 /// Bytes of sound can look like the length and the head of a unit. Such a false unit is usually large, and hides the
-/// real pictures behind it. That many are hardly ever chance, and a real unit has none inside.
+/// real pictures behind it. That many are hardly ever chance. But the larger a real unit is, the more of them
+/// may come up inside, so with `known`, which says that the bytes right before it could be read, more are needed.
 ///
 /// One is enough if it begins less than four bytes after `from`: then `from` is in the middle of a length.
-fn hides_others(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
+fn hides_others(data: &[u8], from: usize, to: usize, known: bool, camera: &Camera) -> bool
     requires { (from < to) × (to ≤ length data.now) }
 {
     let mut at = from + 1;
-    let mut apart = 0u32;
+    let enough = if known { (to - from) / 65536 + 2 } else { 2 };
+    let mut apart = 0usize;
     // Where the last of those that lie apart ends.
     let mut end = at;
     'search: while at < to {
@@ -276,7 +282,7 @@ fn hides_others(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
                 return true;
             }
             if at >= end && next <= to {
-                if apart >= 2 {
+                if apart >= enough {
                     return true;
                 }
                 apart += 1;
@@ -288,8 +294,41 @@ fn hides_others(data: &[u8], from: usize, to: usize, camera: &Camera) -> bool
     false
 }
 
+/// Whether something known begins at `at`. If what lies before was only taken for a unit by chance, this is hardly
+/// ever so. With `known`, the bytes right before that could be read, so less is needed: one frame of sound, or that
+/// the recording may have been cut off here.
+fn goes_on(data: &[u8], at: usize, known: bool, camera: &Camera) -> bool
+    requires { at ≤ length data.now }
+{
+    if unit(data, at, false, camera).is_some() {
+        return true;
+    }
+    let left = data.len() - at;
+    if known {
+        if left < 7 {
+            return true;
+        }
+        if look(data, at, camera).is_some() {
+            let size = length_at(data, at);
+            if size > left - 4 && size <= camera.largest {
+                return true;
+            }
+        }
+    }
+    let Some(sound) = &camera.sound else {
+        return false;
+    };
+    match frame(data, at, sound) {
+        None => false,
+        Some(size) => {
+            known || unit(data, at + size, true, camera).is_some() || frame(data, at + size, sound).is_some()
+        }
+    }
+}
+
 /// The unit at `at`, or None if it is likely that the bytes there only look like one.
-fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<Unit>
+/// `known` says that the bytes right before it could be read.
+fn likely_unit(data: &[u8], at: usize, fresh: bool, known: bool, camera: &Camera) -> Option<Unit>
     requires { at ≤ length data.now }
     ensures {
         elim result [
@@ -303,7 +342,7 @@ fn likely_unit(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<U
     if !found.picture && found.begins && unit(data, at + found.size, true, camera).is_none() {
         return None;
     }
-    if hides_others(data, at, at + found.size, camera) {
+    if !goes_on(data, at + found.size, known, camera) && hides_others(data, at, at + found.size, known, camera) {
         return None;
     }
     Some(found)
@@ -400,27 +439,37 @@ fn likely_frame(data: &[u8], at: usize, fresh: bool, camera: &Camera) -> Option<
     Some(size)
 }
 
-/// The pictures and the sound from `from` on, in the order in which they were recorded. There are none behind the end.
-pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
+/// The pictures and the sound from `from` on, in the order in which they were recorded.
+///
+/// `data` may be only a piece of the recording. Without `last`, the search ends well before the end of it, because
+/// what comes behind decides whether something is a picture. A picture that is not complete then is left to the next
+/// search. If `data` is too short for any of this, `end` is `from`.
+pub fn scan(data: &[u8], from: usize, known: bool, last: bool, camera: &Camera) -> Found
     ensures {
         from ≤ length data.now
-          → specs.Fits from result.pictures (length data.now) × specs.Fits from result.sounds (length data.now)
+          → specs.Fits from result.pictures result.end × specs.Fits from result.sounds result.end
+            × (result.end ≤ length data.now)
     }
 {
     let mut frames = Vec::new();
     let mut sounds = Vec::new();
     if from > data.len() {
-        return Found { pictures: frames, sounds };
+        return Found { pictures: frames, sounds, end: from, known };
     }
     let mut at = from;
     // Where the picture that is being put together begins.
     let mut begin = from;
     let mut picture = false;
     let mut key = false;
-    // Whether the bytes right before `at` could be read.
-    let mut known = true;
+    // Whether the bytes right before `at` could be read, and those right before `begin`.
+    let mut known = known;
+    let mut known_before = known;
     'scan: while at < data.len() {
-        match likely_unit(data, at, begin == at, camera) {
+        // To judge a unit takes at most two more behind it, and each is at most this large.
+        if !last && (data.len() - at) / 4 < camera.largest {
+            return Found { pictures: frames, sounds, end: begin, known: known_before };
+        }
+        match likely_unit(data, at, begin == at, known, camera) {
             None => {
                 // A picture of several parts is of no use if the recording ends in one of them.
                 if picture && !torn(data, at, camera) {
@@ -438,6 +487,7 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
                     }
                 }
                 begin = at;
+                known_before = known;
                 picture = false;
                 key = false;
             }
@@ -446,6 +496,7 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
                 if picture && found.begins {
                     frames.push(Frame { start: begin, size: at - begin, key });
                     begin = at;
+                    known_before = true;
                     picture = false;
                     key = false;
                 }
@@ -462,7 +513,7 @@ pub fn scan(data: &[u8], from: usize, camera: &Camera) -> Found
     if picture {
         frames.push(Frame { start: begin, size: at - begin, key });
     }
-    Found { pictures: frames, sounds }
+    Found { pictures: frames, sounds, end: at, known }
 }
 
 /// The bytes of one picture or frame of sound, exactly as they were recorded. None only if it doesn't lie in the recording.

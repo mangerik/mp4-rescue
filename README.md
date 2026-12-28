@@ -56,7 +56,8 @@ The original recording is only read, and existing files are never overwritten.
 | H.265 / HEVC video, common on recent phones | Supported, with 8 or 10 bits |
 | B-frames, common in videos from editing programs | Supported, for H.264 also in interlaced videos |
 | Other video, such as AV1 or ProRes | Refused with a message |
-| Recordings larger than the free memory | Not supported yet |
+| Recordings larger than the memory | Supported. About 100 MB of memory are enough for most, more if single pictures are very large |
+| Very high bit rates, with pictures of hundreds of kilobytes | Supported with AAC sound. With other sound, pictures may be lost or false ones added |
 
 Data that never reached the storage cannot be recovered by any program.
 
@@ -65,19 +66,19 @@ Data that never reached the storage cannot be recovered by any program.
 1. **Learn from the reference.** Read the decoder settings, the frame rate and what the pictures and the sound of this encoder look like.
 2. **Scan the recording.** Pictures say how long they are. Frames of AAC sound do not, so each is read bit by bit to its end. Where the data is damaged, the scanner searches for the next piece that fits. Sound can resemble a picture by chance, so candidates that hide others are rejected.
 3. **Restore the order.** Read from each picture when it is shown. With B-frames, that is not the order in which they are stored.
-4. **Write a new file.** Copy the pictures and the sound unchanged, from the first picture where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
+4. **Write a new file.** This happens during the scan, which goes through the recording piece by piece. Copy the pictures and the sound unchanged, from the first picture where decoding can begin, and add a new index. Nothing is encoded again, so no quality is lost.
 
 ## What is proved
 
-The scanner has contracts, in [`scan/src/lib.rt`](scan/src/lib.rt), that hold for **any** input, however damaged:
+The scanner has contracts, in [`scan/src/lib.rt`](scan/src/lib.rt), that hold for **any** input, however damaged. A long recording is scanned one piece after the other, and they hold for each:
 
-- Every picture and every frame of sound that it reports lies inside the recording. None is empty, no two pictures overlap, and no two frames of sound do.
+- Every picture and every frame of sound that it reports lies inside the piece, before the place where the next scan goes on. None is empty, no two pictures overlap, and no two frames of sound do.
 - The function that reads out a piece returns exactly the bytes that were recorded there.
 - The scanner always finishes, and never panics.
 
 The readers of the picture headers, in [`h264/src/lib.rt`](h264/src/lib.rt) and [`h265/src/lib.rt`](h265/src/lib.rt), and of AAC sound, in [`aac/src/lib.rt`](aac/src/lib.rt), are proved to finish and never to panic, for any bytes. That the order and the lengths they give are right is only tested.
 
-The contracts do **not** promise that every picture is found, or that everything found is a picture. The [tests](#testing) cover that. The command-line program in [`cli/`](cli/src) has no contracts about its results; Rattle checks only that it is safe.
+The contracts do **not** promise that every picture is found, or that everything found is a picture. The [tests](#testing) cover that. The command-line program in [`cli/`](cli/src) joins the pieces and has no contracts about its results; Rattle checks only that it is safe.
 
 The `proofs` job of the [workflow](https://github.com/mangerik/mp4-rescue/actions/workflows/check.yml) checks everything, including the standard library. See its latest run for the current verdict.
 
@@ -157,12 +158,14 @@ They generate videos, cut them off so that they lose their index, and compare ev
 
 ### Real videos
 
-Version 0.4.0 was also tried on 150 private videos, most of them from editing programs and online services. Three are in H.265, the others in H.264. Each was cut off at 80% and lost its index.
+Version 0.5.0 was also tried on 152 private videos, most of them from editing programs and online services. Three are in H.265, the others in H.264. Each was cut off at 80% and lost its index.
 
 | Reference | Videos | Every whole picture and frame of sound back |
 |---|---|---|
 | Another video with the same settings | 92 | 92 |
-| The video itself, which is easier | 150 | 150 |
+| The video itself, which is easier | 152 | 152 |
+
+A generated recording of 6 GB came back completely as well. The program held 68 MB of memory for it.
 
 The rules were adjusted while testing on these videos, so expect somewhat worse results on others. H.265 from the camera of a phone has not been tried yet. They were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
 
@@ -171,7 +174,8 @@ The rules were adjusted while testing on these videos, so expect somewhat worse 
 - [x] B-frames
 - [x] AAC sound
 - [x] H.265 / HEVC
-- [ ] Recordings larger than the memory
+- [x] Recordings larger than the memory
+- [ ] Very high bit rates with sound other than AAC
 
 Bug reports are welcome in the [issues](https://github.com/mangerik/mp4-rescue/issues). Please name the device or program that made the recording, and do not attach private videos.
 
