@@ -14,8 +14,8 @@ BROKEN     the recording that does not open. It is only read, never changed.
 HEALTHY    a video that opens, from the same device or program with the same settings.
 RESCUED    the new file. It must not exist yet.";
 
-/// The size of the pictures comes from the healthy video, and nothing in the recording shows that it is another one.
-const ADVICE: &str = "If the pictures look garbled, try another healthy video: one with the same picture size,
+/// The size of the pictures and how they are turned come from the healthy video. The program cannot tell when they are wrong.
+const ADVICE: &str = "If the pictures look garbled or lie on their side, try another healthy video: one with the same picture size,
 recorded with the device held the same way, upright or sideways.";
 
 struct Request {

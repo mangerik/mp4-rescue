@@ -79,4 +79,6 @@ encode healthy-hevc-poor 20 testsrc2 3 noise "${hevc[@]}" -vf "hue=b=-10:enable=
 encode reference-large 1 testsrc2 2 noise -vf noise=alls=40:allf=t -preset ultrafast -qp 6 &
 encode healthy-large 20 testsrc2 2 noise -vf noise=alls=40:allf=t -preset ultrafast -qp 6 &
 wait
+# As phones mark a video when they are held upright: the pictures are stored as before, with a note to turn them.
+ffmpeg -nostdin -v error -y -display_rotation 90 -i "$out/reference-audio.mp4" -c copy "$out/reference-turned.mp4"
 for kind in "" -audio -noise -bframes -export -interlaced -uneven -poor -mono -surround -other -hevc -hevc10 -hevc-poor -large; do cut_at "healthy$kind" "broken$kind" 70; done

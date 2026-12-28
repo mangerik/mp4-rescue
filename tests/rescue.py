@@ -120,7 +120,7 @@ def advises():
     """With a reference of another picture size everything is found, but it does not decode. So the program must say what to try."""
     broken, output = fixtures / "broken-audio.mp4", work / "upright.mp4"
     done = run(broken, fixtures / "reference-upright.mp4", output)
-    assert done.returncode == 0 and "look garbled" in done.stdout and "same picture size" in done.stdout, (done.stdout, done.stderr)
+    assert done.returncode == 0 and "look garbled or lie on their side" in done.stdout and "same picture size" in done.stdout, (done.stdout, done.stderr)
     healthy, ends = packets(fixtures / "healthy-audio.mp4")
     whole = [p for p, end in zip(healthy, ends) if end <= broken.stat().st_size]
     got, _ = packets(output)
@@ -130,6 +130,21 @@ def advises():
     except AssertionError:
         return "it says what to try"
     raise AssertionError("the pictures decode, so this shows nothing")
+
+
+def rotation(path):
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream_side_data=rotation", "-of", "json", path])
+    return [int(s["rotation"]) for s in json.loads(out)["streams"][0].get("side_data_list", []) if "rotation" in s]
+
+
+def turns():
+    """The note that turns the pictures comes from the reference."""
+    output, reference = work / "turned.mp4", fixtures / "reference-turned.mp4"
+    done = run(fixtures / "broken-audio.mp4", reference, output)
+    assert done.returncode == 0, done.stderr
+    assert rotation(reference) in ([90], [-90]) and not rotation(fixtures / "healthy-audio.mp4"), "the fixtures are not as expected"
+    assert rotation(output) == rotation(reference), f"{rotation(output)} instead of {rotation(reference)}"
+    return "turned as the reference is"
 
 
 def stays_small():
@@ -185,6 +200,7 @@ jobs = {
     "H.265 and a reference that shows little": lambda: rescues("-hevc-poor"),
     "a very high bit rate": lambda: rescues("-large"),
     "a reference of another picture size": advises,
+    "a reference that is turned": turns,
     "a recording larger than what it holds in memory": stays_small,
     "a healthy file is refused": lambda: refuses(fixtures / "healthy.mp4", fixtures / "reference.mp4", "still has its index"),
     "a broken reference is refused": lambda: refuses(fixtures / "broken.mp4", fixtures / "broken.mp4", "not a healthy MP4"),

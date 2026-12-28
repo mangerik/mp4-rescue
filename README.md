@@ -42,7 +42,7 @@ mp4-rescue broken.mp4 --reference healthy.mp4 --output rescued.mp4
 
 The reference is needed because the lost index also held the settings for decoding. If you have no such video, record a few seconds with the same device.
 
-**If the rescued pictures look garbled**, try another reference before you give up. It must have the same picture size, so hold the device the same way as in the lost recording, upright or sideways. Some apps swap width and height when the device is turned. The program takes the size from the reference and cannot tell when it is the wrong one.
+**If the rescued pictures look garbled or lie on their side**, try another reference before you give up. Hold the device the same way as in the lost recording, upright or sideways. Some apps swap width and height when the device is turned, and phones often store a note to turn the pictures instead. The program takes both from the reference and cannot tell when they are wrong.
 
 The original recording is only read, and existing files are never overwritten.
 
@@ -53,7 +53,7 @@ The original recording is only read, and existing files are never overwritten.
 | H.264 / AVC video | Supported |
 | AAC sound, mono to surround | Supported, also with the extensions of HE-AAC, which are not tested yet |
 | Other sound, such as PCM, or more than one sound track | Left out with a message. The pictures are still rescued |
-| Rotated phone videos | The rotation is taken from the reference. Not tested yet |
+| Rotated phone videos | Supported. The rotation is taken from the reference, so the device must have been held the same way |
 | Variable frame rate, common on phones | The average rate is taken from the length of the sound, so pictures and sound stay together overall but may be briefly apart. Without sound, the average of the reference is used |
 | H.265 / HEVC video, common on recent phones | Supported, with 8 or 10 bits |
 | B-frames, common in videos from editing programs | Supported, for H.264 also in interlaced videos |
@@ -169,7 +169,9 @@ Version 0.5.0 was also tried on 152 private videos, most of them from editing pr
 
 A generated recording of 6 GB came back completely as well. The program held 68 MB of memory for it.
 
-The rules were adjusted while testing on these videos, so expect somewhat worse results on others. H.265 from the camera of a phone has not been tried yet. They were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
+Two original recordings from the camera of an iPhone, one held sideways and one upright, came back completely too, each with itself and with the other as the reference. They are in H.265, 4K at 60 pictures a second, and about five seconds long. The extra data that the iPhone stores beside the pictures and the sound is left out. Other phones, HDR and a varying frame rate straight from a camera have not been tried yet.
+
+The rules were adjusted while testing on the 152 videos, so expect somewhat worse results on others. All of these recordings were cut off cleanly. Where the storage itself was damaged, sound may be lost in the middle, and what follows then plays slightly early.
 
 ## Roadmap
 
